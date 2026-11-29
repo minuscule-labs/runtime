@@ -1,3 +1,5 @@
+import type { RuntimeHostToolDefinition, RuntimeHostToolTarget } from "./host-tools.js";
+export { hostToolDefinitions, hostToolTarget, HOST_TOOL_LIMITS, type RuntimeHostToolDefinition, type RuntimeHostToolTarget, type RuntimeHostToolCall } from "./host-tools.js";
 import type { RuntimeSessionProfile } from "./session-profile.js";
 import type { RuntimeIntegrationSnapshot } from "./session-integrations.js";
 import type { RuntimeSessionEvents } from "./session-events.js";
@@ -56,6 +58,8 @@ export interface AgentStartConfig {
   /** Restrict the session to these adapter-discovered skills. Omit to preserve harness defaults.
    * An id the adapter no longer discovers is left out or refused; it never enables anything else. */
   skillIds?: string[];
+  /** Bounded data-only declarations for native host callbacks in owned managed sessions. */
+  hostTools?: RuntimeHostToolDefinition[];
 }
 
 export interface RuntimeModelCapability {
@@ -179,6 +183,8 @@ export interface AgentRuntime {
   status(sessionId: string): Promise<AgentStatus>;
   /** Query allowlisted live-session capabilities without exposing adapter internals. */
   sessionCapabilities?(sessionId: string): Promise<RuntimeSessionCapabilities>;
+  /** Configure callbacks on the exact existing owned worker. No start/resume/discovery or persisted credentials. */
+  configureHostTools?(managedSessionId: string, ownerId: string, target: RuntimeHostToolTarget | undefined): Promise<void>;
   /** Inspect an existing exact-owner managed worker. No start/resume/discovery or stored-data mutation. */
   inspectSessionProfile?(managedSessionId: string, ownerId: string, options?: { signal?: AbortSignal }): Promise<RuntimeSessionProfile | undefined>;
   /** Read current integrations from the exact-owner existing worker. Missing method means unsupported, not absent integrations. */

@@ -26,6 +26,7 @@ import type {
 } from "@minu/runtime-core";
 import { sessionProfile, SESSION_PROFILE_LIMITS, sessionEvents, SESSION_EVENTS_LIMITS, sessionIntegrations, SESSION_INTEGRATIONS_LIMITS, type RuntimeIntegrationSnapshot, runtimeInput } from "@minu/runtime-core";
 import { PiRpcProcess } from "./pi-rpc.js";
+import { hostToolDefinitions, hostToolTarget, type RuntimeHostToolTarget } from "@minu/runtime-core";
 import { processGroupExists, terminateManagedWorker } from "./worker-recovery.js";
 import { removeRegistration } from "./registry.js";
 import { inspectRegistration, listRegistrations, readRegistration, registryDirectory, type PiSessionRegistration } from "./registry.js";
@@ -229,6 +230,8 @@ export class PiAgentRuntime implements AgentRuntime {
     config: AgentStartConfig,
     managed?: { managedSessionId: string; ownerId: string; sessionFile?: string },
   ): Promise<AgentSession> {
+    const hostTools = hostToolDefinitions(config.hostTools ?? []);
+    if (hostTools.length && !managed) throw new Error("Native host tools require an owned managed session");
     if (config.systemPrompt !== undefined && config.appendSystemPrompt !== undefined) {
       throw new Error("systemPrompt and appendSystemPrompt cannot both be set");
     }
@@ -262,10 +265,15 @@ export class PiAgentRuntime implements AgentRuntime {
     const readyFile = resolve(directory, `.launch-${launchId}.json`);
     const logFile = resolve(directory, `.launch-${launchId}.log`);
     const promptFile = resolve(directory, `.launch-${launchId}.prompt`);
+    const toolsFile = resolve(directory, `.launch-${launchId}.host-tools.json`);
     const worker = this.options.workerPath
       ? resolve(this.options.workerPath)
       : fileURLToPath(new URL("./owned-worker.js", import.meta.url));
     const workerArgs = [worker, "--cwd", cwd, "--ready-file", readyFile, "--log-file", logFile];
+    if (hostTools.length) {
+      await writeFile(toolsFile, JSON.stringify(hostTools), { mode: 0o600 });
+      workerArgs.push("--host-tools-file", toolsFile);
+    }
     if (managed) {
       workerArgs.push("--runtime-session-id", managed.managedSessionId, "--runtime-owner-id", managed.ownerId);
       if (managed.sessionFile) workerArgs.push("--resume-session-file", managed.sessionFile);
@@ -351,7 +359,7 @@ export class PiAgentRuntime implements AgentRuntime {
     } finally {
       cancelled = true;
       if (!started) await terminateChild(child);
-      await Promise.all([readyFile, `${readyFile}.tmp`, promptFile].map((path) => rm(path, { force: true })));
+      await Promise.all([readyFile, `${readyFile}.tmp`, promptFile, toolsFile].map((path) => rm(path, { force: true })));
     }
   }
 
@@ -754,6 +762,22 @@ export class PiAgentRuntime implements AgentRuntime {
     return this.inspectManaged(managedSessionId, ownerId, options, {
       path: "/session-profile", limits: SESSION_PROFILE_LIMITS, decode: value => sessionProfile(value.profile),
     });
+  }
+
+  async configureHostTools(managedSessionId: string, ownerId: string, target: RuntimeHostToolTarget | undefined): Promise<void> {
+    validateManagedSessionIdentity(managedSessionId, ownerId);
+    const value = target === undefined ? null : hostToolTarget(target);
+    const registration = await inspectRegistration(managedSessionId);
+    if (!registration || registration.ownerId !== ownerId) throw new Error("Native host tools unavailable");
+    const response = await fetch(`${registration.endpoint}/host-tools`, { method: "POST", redirect: "error",
+      signal: AbortSignal.timeout(5000), headers: { authorization: `Bearer ${registration.token}`,
+        "content-type": "application/json", "x-minu-runtime-owner": ownerId, "x-minu-runtime-session": managedSessionId },
+      body: JSON.stringify({ target: value }) });
+    // The response is empty. Never consume or reflect a worker's diagnostic body.
+    await response.body?.cancel();
+    const current = await inspectRegistration(managedSessionId);
+    if (response.status !== 204 || !current || current.ownerId !== ownerId || current.endpoint !== registration.endpoint
+      || current.token !== registration.token || current.pid !== registration.pid) throw new Error("Native host tools unavailable");
   }
 
   async inspectSessionIntegrations(managedSessionId: string, ownerId: string, options: { signal?: AbortSignal } = {}): Promise<RuntimeIntegrationSnapshot | undefined> {

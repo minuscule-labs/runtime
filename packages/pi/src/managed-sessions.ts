@@ -7,6 +7,7 @@ import type {
   ManagedSessionSummary,
 } from "@minu/runtime-core";
 import { registryDirectory } from "./registry.js";
+import { hostToolDefinitions } from "@minu/runtime-core";
 
 const OWNER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const MANAGED_SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
@@ -137,6 +138,7 @@ function normalizedLaunchConfig(config: AgentStartConfig, cwd: string): AgentSta
     ...(config.model ? { model: { provider: config.model.provider, id: config.model.id } } : {}),
     ...(config.reasoningLevel !== undefined ? { reasoningLevel: config.reasoningLevel } : {}),
     ...(config.skillIds !== undefined ? { skillIds: [...config.skillIds] } : {}),
+    ...(config.hostTools !== undefined ? { hostTools: hostToolDefinitions(config.hostTools) } : {}),
   };
 }
 
@@ -144,6 +146,7 @@ function validateManifest(manifest: ManagedSessionManifest): void {
   if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
     throw new Error("Invalid Runtime managed-session manifest");
   }
+  if (manifest.launchConfig?.hostTools !== undefined) hostToolDefinitions(manifest.launchConfig.hostTools);
   validateManagedSessionIdentity(manifest.managedSessionId, manifest.ownerId);
   if (manifest.version !== 2 || !MANIFEST_STATES.includes(manifest.state)) {
     throw new Error("Invalid Runtime managed-session manifest");

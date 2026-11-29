@@ -12,6 +12,7 @@ import type {
 } from "@minu/runtime-core";
 import { sessionProfile, SESSION_PROFILE_LIMITS, SESSION_EVENTS_LIMITS, sessionIntegrations, SESSION_INTEGRATIONS_LIMITS, type RuntimeIntegrationSnapshot, runtimeInput, RuntimeInputError, RUNTIME_INPUT_LIMITS } from "@minu/runtime-core";
 import { SessionEventLog } from "./session-events.js";
+import { hostToolTarget, type RuntimeHostToolTarget } from "@minu/runtime-core";
 
 const MAX_INPUT_BYTES = 1024 * 1024;
 const DEFAULT_TURN_RETENTION_LIMIT = 1_000;
@@ -32,6 +33,7 @@ export interface PiBridgeServerOptions {
   managedSession?: { id: string; ownerId: string };
   getSessionProfile?(signal: AbortSignal): Promise<RuntimeSessionProfile>;
   getSessionIntegrations?(signal: AbortSignal): Promise<RuntimeIntegrationSnapshot>;
+  configureHostTools?(target: RuntimeHostToolTarget | undefined): void;
   stop?(): Promise<void> | void;
   /** Managed sessions reject stop unless idle, closing the send/stop race at admission. */
   stopRequiresIdle?: boolean;
@@ -223,6 +225,27 @@ export async function createPiBridgeServer(options: PiBridgeServerOptions): Prom
           if (!response.destroyed) json(response, 200, { snapshot: sessionIntegrations({ ...sessionIntegrations(value), workerId: observationWorkerId }) });
         } catch { if (!response.destroyed) json(response, 503, { error: "Session integrations unavailable" }); }
         finally { clearTimeout(timer); response.off("close", closed); }
+        return;
+      }
+
+      if (url.pathname === "/host-tools") {
+        response.setHeader("cache-control", "no-store");
+        if (!options.managedSession || !options.configureHostTools
+          || request.headers["x-minu-runtime-owner"] !== options.managedSession.ownerId
+          || request.headers["x-minu-runtime-session"] !== options.managedSession.id) {
+          json(response, 404, { error: "Native host tools unavailable" }); return;
+        }
+        if (request.method !== "POST" || url.search || stopRequested || options.getStatus() === "offline") {
+          json(response, 503, { error: "Native host tools unavailable" }); return;
+        }
+        const timer = setTimeout(() => request.destroy(), 5000);
+        try {
+          const body = await readJson(request, 4096) as Record<string, unknown>;
+          if (!body || Object.keys(body).length !== 1 || !("target" in body)) throw new Error("Invalid native host tool configuration");
+          if (stopRequested || options.getStatus() === "offline") throw new Error("Native host tools unavailable");
+          options.configureHostTools(body.target === null ? undefined : hostToolTarget(body.target));
+          response.writeHead(204); response.end();
+        } finally { clearTimeout(timer); }
         return;
       }
 
