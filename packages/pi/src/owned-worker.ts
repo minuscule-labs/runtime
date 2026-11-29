@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 import { randomBytes } from "node:crypto";
-import { mkdir, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { hostToolDefinitions } from "@minu/runtime-core";
+import { createOwnedHostTools, type OwnedHostTools } from "./host-tools.js";
 import type { AgentReasoningLevel, AgentStatus, RuntimeImageContent } from "@minu/runtime-core";
 import { normalizePiMessages } from "./messages.js";
 import { PiRpcProcess, type RpcEvent } from "./pi-rpc.js";
@@ -71,6 +74,7 @@ if (runtimeSessionId && runtimeOwnerId) validateManagedSessionIdentity(runtimeSe
 if (resumeSessionFile && !runtimeSessionId) throw new Error("Only managed Runtime sessions can resume a transcript");
 let rpc: PiRpcProcess | undefined;
 let bridge: PiBridgeServer | undefined;
+let hostTools: OwnedHostTools | undefined;
 let sessionId: string | undefined;
 let registrationId: string | undefined;
 let status: AgentStatus = "offline";
@@ -200,6 +204,7 @@ async function shutdown(exitCode = 0): Promise<void> {
   publishStatus("offline");
   pending?.reject(new Error("Runtime-owned Pi session stopped before the turn completed"));
   pending = undefined;
+  await hostTools?.close();
   await rpc?.stop().catch((error) => log(`Failed to stop Pi: ${String(error)}\n`));
   await bridge?.close().catch((error) => log(`Failed to close bridge: ${String(error)}\n`));
   if (registrationId) await removeRegistration(registrationId);
@@ -223,12 +228,21 @@ async function main(): Promise<void> {
     await validatePiSessionFile(resumeSessionFile, cwd, manifest.transcriptId);
     await recordManagedSessionWorkerStarted(runtimeSessionId, runtimeOwnerId, process.argv.includes("--isolated-process-group"));
   }
+  const toolsFile = optionalArgument("--host-tools-file");
+  if (toolsFile) {
+    if (!runtimeSessionId || !runtimeOwnerId) throw new Error("Native host tools require an owned managed session");
+    const definitions = hostToolDefinitions(JSON.parse(await readFile(toolsFile, "utf8")));
+    hostTools = await createOwnedHostTools({ definitions, getTurn: () => pending?.dispatched ? pending : undefined });
+  }
   rpc = new PiRpcProcess(cwd, (text) => void log(text), {
     systemPromptFile,
     appendSystemPromptFile,
     sessionFile: resumeSessionFile,
     disableSkillDiscovery,
     skillPaths,
+    ...(hostTools ? { extensionPaths: [fileURLToPath(new URL("./host-tools-extension.js", import.meta.url))],
+      privateEnv: { MINU_RUNTIME_HOST_TOOL_ORIGIN: hostTools.extensionTarget.origin,
+        MINU_RUNTIME_HOST_TOOL_TOKEN: hostTools.extensionTarget.token } } : {}),
   });
   rpc.onEvent(handleEvent);
   rpc.onExit((_code, _signal) => {
@@ -269,6 +283,7 @@ async function main(): Promise<void> {
       managedSession: { id: runtimeSessionId, ownerId: runtimeOwnerId },
       getSessionProfile: createSessionProfileReader(rpc, sessionId),
       getSessionIntegrations: createSessionIntegrationsReader(rpc, sessionId),
+      ...(hostTools ? { configureHostTools: (target) => hostTools!.configure(target) } : {}),
     } : {}),
     send: inject,
     supportsImages,

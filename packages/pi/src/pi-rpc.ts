@@ -18,6 +18,8 @@ export interface PiRpcProcessOptions {
   disableSkillDiscovery?: boolean;
   skillPaths?: string[];
   command?: string;
+  extensionPaths?: string[];
+  privateEnv?: Record<string, string>;
 }
 
 interface PendingRequest {
@@ -48,10 +50,11 @@ export class PiRpcProcess {
     }
     if (options.disableSkillDiscovery) args.push("--no-skills");
     for (const skillPath of options.skillPaths ?? []) args.push("--skill", skillPath);
+    for (const path of options.extensionPaths ?? []) args.push("--extension", path);
     this.child = spawn(options.command ?? process.env.PI_COMMAND ?? "pi", args, {
       cwd,
       stdio: ["pipe", "pipe", "pipe"],
-      env: process.env,
+      env: { ...process.env, ...options.privateEnv },
     });
     this.child.stdout.on("data", (chunk: Buffer) => this.consume(chunk));
     this.child.stdin.on("error", (error) => this.failAll(error));
