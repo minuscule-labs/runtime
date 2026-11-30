@@ -2,6 +2,8 @@ export interface RuntimeHostToolDefinition {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  /** Trusted host execution budget; zero delegates the deadline to the host. Never a model argument. */
+  timeoutMs?: number;
 }
 /** Private owner-supplied callback. Never include this in model input or persisted launch config. */
 export interface RuntimeHostToolTarget { origin: string; token: string }
@@ -39,12 +41,14 @@ export function hostToolDefinitions(value: unknown): RuntimeHostToolDefinition[]
   if (!Array.isArray(value) || value.length > HOST_TOOL_LIMITS.tools) invalid();
   const result = value.map(item => {
     if (!item || typeof item !== "object" || Array.isArray(item)
-      || Object.keys(item).some(key => !["name", "description", "inputSchema"].includes(key))
+      || Object.keys(item).some(key => !["name", "description", "inputSchema", "timeoutMs"].includes(key))
       || typeof item.name !== "string" || !/^[a-z][a-z0-9_]{0,63}$/.test(item.name)
-      || typeof item.description !== "string" || !item.description.trim() || item.description.length > 2000) invalid();
+      || typeof item.description !== "string" || !item.description.trim() || item.description.length > 2000
+      || (item.timeoutMs !== undefined && (!Number.isSafeInteger(item.timeoutMs) || item.timeoutMs < 0 || item.timeoutMs > 2_147_483_647))) invalid();
     const schema = jsonSchema(item.inputSchema) as Record<string, unknown>;
     if (!schema || schema.type !== "object" || schema.additionalProperties !== false) invalid();
-    return { name: item.name, description: item.description, inputSchema: schema };
+    return { name: item.name, description: item.description, inputSchema: schema,
+      ...(item.timeoutMs !== undefined ? { timeoutMs: item.timeoutMs } : {}) };
   });
   if (new Set(result.map(item => item.name)).size !== result.length
     || new TextEncoder().encode(JSON.stringify(result)).byteLength > HOST_TOOL_LIMITS.declarationBytes) invalid();
