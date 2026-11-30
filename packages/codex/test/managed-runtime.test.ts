@@ -129,7 +129,7 @@ test("public managed creation saves identity without native launch and reports t
   assert.equal((await f.calls()).some(call => call.method === "turn/start" || (call.method === "thread/start" && call.params.ephemeral !== true)), false);
   assert.deepEqual(await f.store.read(session.id, session.ownerId), saved);
   assert.deepEqual(await f.runtime.sessionCapabilities(session.id), { version: 1, safeActivityEvents: true,
-    interrupt: true, reconnectExisting: true, interactiveAttach: false, openDiagnostic: await diagnosticAvailable(), liveSkillVerification: false });
+    interrupt: true, reconnectExisting: true, interactiveAttach: false, openDiagnostic: await diagnosticAvailable(), liveSkillVerification: false, exactTurnSteering: true });
   const stream = f.runtime.events(session.id);
   assert.equal((await stream.next()).value?.type, "status");
   await stream.return?.();
@@ -491,6 +491,24 @@ test("public controls retain retries/conflicts and bind one native thread across
   assert.equal((await f.calls()).filter(call => call.method === "thread/start").length, 1);
   assert.equal((await f.calls()).filter(call => call.method === "turn/start").length, 2);
   assert.equal((await f.calls()).filter(call => call.method === "turn/steer").length, 1);
+});
+
+test("managed exact-turn steering retains caller turn identity through worker fences", { timeout: 15_000 }, async t => {
+  const f = await fixture(t, "held");
+  const { id } = await f.create();
+  assert.equal((await f.runtime.sessionCapabilities(id)).exactTurnSteering, true);
+  await f.runtime.startTurn(id, "selected", "hello");
+  await dispatched(f.calls);
+  await assert.rejects(f.runtime.steerTurn(id, "wrong", "wrong"), /409/);
+  await f.runtime.steerTurn(id, "selected", "guidance");
+  await f.runtime.interrupt(id);
+  await settled(f.runtime, id, "selected");
+  await f.runtime.startTurn(id, "next", "continue");
+  await dispatched(f.calls, 2);
+  await assert.rejects(f.runtime.steerTurn(id, "selected", "late"), /409/);
+  const calls = (await f.calls()).filter(call => call.method === "turn/steer");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.params.expectedTurnId, "native-turn-1");
 });
 
 test("managed send waits for settlement, rejects interruption and never replays", { timeout: 15_000 }, async t => {

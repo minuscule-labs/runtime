@@ -266,6 +266,31 @@ for (const scenario of ["held", "slow-start"]) {
   });
 }
 
+for (const scenario of ["held", "slow-start"]) {
+  test(`caller-selected exact-turn steering rejects stale turns (${scenario})`, async t => {
+    const f = await fixture(t, scenario);
+    const { id } = await f.start();
+    await f.runtime.startTurn(id, "selected", "hello");
+    await assert.rejects(f.runtime.steerTurn(id, "another-turn", "wrong"), CodexSessionBusyError);
+    await f.runtime.steerTurn(id, "selected", "guidance");
+    await f.runtime.interrupt(id);
+    await settled(f.runtime, id, "selected");
+    await f.runtime.startTurn(id, "next", "continue");
+    await assert.rejects(f.runtime.steerTurn(id, "selected", "late"), CodexSessionBusyError);
+    const calls = (await f.log()).filter(call => call.method === "turn/steer");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.params.expectedTurnId, "native-turn-1");
+  });
+}
+
+test("exact-turn steering rechecks settlement while awaiting native admission", async t => {
+  const f = await fixture(t, "early-completion");
+  const { id } = await f.start();
+  await f.runtime.startTurn(id, "ends-before-start-response", "hello");
+  await assert.rejects(f.runtime.steerTurn(id, "ends-before-start-response", "late"), CodexSessionBusyError);
+  assert.equal((await f.log()).filter(call => call.method === "turn/steer").length, 0);
+});
+
 for (const scenario of ["steer-history", "steer-history-response"]) {
   test(`history deduplicates the original prompt but preserves steering (${scenario})`, async t => {
     const f = await fixture(t, scenario);
@@ -344,7 +369,7 @@ test("advertises only verified capabilities and rejects incompatible images with
   assert.deepEqual(await f.runtime.inputCapabilities(id), { version: 1, images: false });
   assert.deepEqual(await f.runtime.sessionCapabilities(id), {
     version: 1, safeActivityEvents: true, interrupt: true, reconnectExisting: false,
-    interactiveAttach: false, openDiagnostic: false, liveSkillVerification: false,
+    interactiveAttach: false, openDiagnostic: false, liveSkillVerification: false, exactTurnSteering: true,
   });
   await assert.rejects(f.runtime.send(id, "picture", [{ type: "image", mimeType: "image/png", data: "YQ==" }]), /does not support images/);
   await assert.rejects(f.runtime.send(id, ""), /required/);

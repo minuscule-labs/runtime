@@ -145,6 +145,8 @@ export interface RuntimeSessionCapabilities {
   interactiveAttach: boolean;
   openDiagnostic: boolean;
   liveSkillVerification: boolean;
+  /** Missing/false means caller-selected exact-turn steering is not verified. */
+  exactTurnSteering?: boolean;
 }
 
 export interface AgentRuntime {
@@ -178,6 +180,9 @@ export interface AgentRuntime {
   turn(sessionId: string, turnId: string): Promise<AgentTurn | undefined>;
   /** Adjust an active run at the harness's next safe model boundary. */
   steer(sessionId: string, input: string): Promise<void>;
+  /** Steer only the named stable Runtime turn. Never retarget, queue or retry.
+   * Requires a live exactTurnSteering capability; resolution means adapter acceptance only. */
+  steerTurn?(sessionId: string, expectedTurnId: string, input: string): Promise<void>;
   /** Abort the active run. This does not undo tool side effects. */
   interrupt(sessionId: string): Promise<void>;
   status(sessionId: string): Promise<AgentStatus>;

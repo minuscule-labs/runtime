@@ -399,6 +399,7 @@ interface AgentRuntime {
   inputCapabilities?(sessionId: string): Promise<RuntimeInputCapabilities>;
   turn(sessionId: string, turnId: string): Promise<AgentTurn | undefined>;
   steer(sessionId: string, input: string): Promise<void>;
+  steerTurn?(sessionId: string, expectedTurnId: string, input: string): Promise<void>;
   interrupt(sessionId: string): Promise<void>;
   status(sessionId: string): Promise<AgentStatus>;
   sessionCapabilities?(sessionId: string): Promise<RuntimeSessionCapabilities>;
@@ -416,6 +417,17 @@ interface AgentRuntime {
 ```
 
 Runtime-owned sessions are preferred for agents created by applications. Attached sessions allow an existing native TUI to opt into Runtime through a minimal harness adapter.
+
+For caller-selected exact-turn guidance, require both `steerTurn` and a live
+`sessionCapabilities(sessionId).exactTurnSteering === true`. Pass the stable
+Runtime turn id returned by `startTurn`; never substitute a later active turn or
+fall back to session-only `steer`. Codex carries this target through its
+managed-worker boundary to the native expected-turn operation. Older workers, Pi
+and Claude Code do not advertise this capability: their native session-only
+guidance delivery has no verified expected-turn check. Resolution means adapter acceptance, not proof the model
+applied the guidance. A timeout is an uncertain result and must not be replayed
+automatically. Applications that need durable request receipts supply them above
+Runtime; this method does not add an exactly-once request ledger.
 
 ## Managed-session lifecycle
 
