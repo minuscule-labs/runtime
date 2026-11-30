@@ -18,7 +18,10 @@ import { codexInputFingerprint, nativeInput } from "./input.js";
 
 type EventPayload<T = AgentEvent> = T extends AgentEvent ? Omit<T, "sessionId" | "timestamp"> : never;
 
-export class CodexSessionBusyError extends Error {}
+export class CodexSessionBusyError extends Error {
+  /** Local admission rejection: no steering request reached the native turn. */
+  readonly steeringOutcome = "not_delivered" as const;
+}
 export class CodexSessionOfflineError extends Error {}
 /** @internal Raised only before input admission/native dispatch. */
 export class CodexInputRejectedError extends Error {}
@@ -343,6 +346,25 @@ export class CodexAgentRuntime implements AgentRuntime {
     });
   }
 
+  async steerTurn(sessionId: string, expectedTurnId: string, input: string): Promise<void> {
+    if (typeof expectedTurnId !== "string" || !expectedTurnId.trim()) throw new CodexSessionBusyError("Expected turn is required");
+    const message = checkedInput(input);
+    if (this.managed.has(sessionId)) {
+      await this.managed.request(sessionId, "steerTurn", { turnId: expectedTurnId, input: message });
+      return;
+    }
+    const session = this.session(sessionId);
+    const execution = this.working(session);
+    if (execution.turn.id !== expectedTurnId) throw new CodexSessionBusyError("Expected turn is no longer active");
+    await execution.started;
+    if (session.stopping || session.active !== execution || execution.turn.id !== expectedTurnId || !execution.nativeId)
+      throw new CodexSessionBusyError("Expected turn has already settled");
+    await session.rpc.request("turn/steer", {
+      threadId: session.threadId, expectedTurnId: execution.nativeId,
+      input: [{ type: "text", text: message, text_elements: [] }],
+    });
+  }
+
   async interrupt(sessionId: string): Promise<void> {
     if (this.managed.has(sessionId)) { await this.managed.request(sessionId, "interrupt"); return; }
     const session = this.session(sessionId);
@@ -380,11 +402,12 @@ export class CodexAgentRuntime implements AgentRuntime {
       if (value?.version !== 1 || ["safeActivityEvents", "interrupt", "reconnectExisting", "interactiveAttach", "openDiagnostic", "liveSkillVerification"].some(key => typeof value[key] !== "boolean")) throw new Error("Codex live session capabilities are unavailable");
       return { version: 1, safeActivityEvents: await this.managed.supportsEvents(sessionId), reconnectExisting: true,
         interrupt: value.interrupt as boolean, interactiveAttach: value.interactiveAttach as boolean,
-        openDiagnostic: value.openDiagnostic === true && await this.managed.supportsDiagnostic(sessionId), liveSkillVerification: value.liveSkillVerification as boolean };
+        openDiagnostic: value.openDiagnostic === true && await this.managed.supportsDiagnostic(sessionId), liveSkillVerification: value.liveSkillVerification as boolean,
+        exactTurnSteering: value.exactTurnSteering === true };
     }
     const session = this.session(sessionId);
     if (session.stopping || session.state === "offline") throw new CodexSessionOfflineError("Codex session is offline");
-    return { version: 1, safeActivityEvents: true, interrupt: true, reconnectExisting: false, interactiveAttach: false, openDiagnostic: false, liveSkillVerification: false };
+    return { version: 1, safeActivityEvents: true, interrupt: true, reconnectExisting: false, interactiveAttach: false, openDiagnostic: false, liveSkillVerification: false, exactTurnSteering: true };
   }
 
   events(sessionId: string): AsyncIterableIterator<AgentEvent> {

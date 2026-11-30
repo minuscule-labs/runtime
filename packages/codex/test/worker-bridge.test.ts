@@ -208,7 +208,8 @@ test("survives controller disconnect and preserves worker-owned turn idempotency
   assert.equal((await reconnected.request<AgentTurn>("startTurn", { turnId: "stable-turn", input: "hello" })).status, "running");
   await assert.rejects(reconnected.request("startTurn", { turnId: "stable-turn", input: "changed" }), /400/);
   await assert.rejects(reconnected.request("startTurn", { turnId: "busy", input: "no" }), /409/);
-  await reconnected.request("steer", { input: "Focus" });
+  await assert.rejects(reconnected.request("steerTurn", { turnId: "stale", input: "Wrong" }), /409/);
+  await reconnected.request("steerTurn", { turnId: "stable-turn", input: "Focus" });
   await reconnected.request("interrupt");
   assert.equal((await settled(reconnected, "stable-turn")).status, "interrupted");
   assert.equal((await reconnected.request<AgentTurn>("startTurn", { turnId: "stable-turn", input: "hello" })).status, "interrupted");

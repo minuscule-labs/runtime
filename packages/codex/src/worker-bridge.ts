@@ -42,7 +42,7 @@ async function readBody(request: IncomingMessage): Promise<Record<string, unknow
   throw new BridgeError(400, "Invalid bridge request");
 }
 
-export type CodexWorkerRuntime = Pick<AgentRuntime, "status" | "messages" | "turn" | "startTurn" | "steer" | "interrupt" | "stop"> & Partial<Pick<AgentRuntime, "events" | "inputCapabilities" | "sessionCapabilities" | "inspectSessionProfile" | "inspectSessionEvents">>
+export type CodexWorkerRuntime = Pick<AgentRuntime, "status" | "messages" | "turn" | "startTurn" | "steer" | "interrupt" | "stop"> & Partial<Pick<AgentRuntime, "steerTurn" | "events" | "inputCapabilities" | "sessionCapabilities" | "inspectSessionProfile" | "inspectSessionEvents">>
   & { recordSessionEvent?(code: RuntimeSessionEventCode): void };
 
 /** Internal RPC boundary only; no discovery, persistence, native resume, or managed API. */
@@ -217,6 +217,14 @@ export async function createCodexWorkerBridge(
         case "steer": {
           const input = text("input"); observe("steer_requested");
           try { await runtime.steer(session.id, input); observe("steer_acknowledged"); }
+          catch (error) { observe("steer_failed"); throw error; }
+          result = null; break;
+        }
+        case "steerTurn": {
+          const input = text("input"); const turnId = text("turnId");
+          if (!runtime.steerTurn) throw new BridgeError(405, "Exact-turn steering unavailable");
+          observe("steer_requested");
+          try { await runtime.steerTurn(session.id, turnId, input); observe("steer_acknowledged"); }
           catch (error) { observe("steer_failed"); throw error; }
           result = null; break;
         }

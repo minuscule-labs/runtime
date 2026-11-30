@@ -7,7 +7,7 @@ import { BoundedEvents, checkedEvent, EVENT_LIMITS } from "./event-stream.js";
 
 export interface CodexWorkerEvents extends AsyncIterableIterator<AgentEvent> { readonly ready: Promise<void> }
 
-export type CodexWorkerMethod = "identity" | "status" | "inputCapabilities" | "sessionCapabilities" | "messages" | "turn" | "startTurn" | "steer" | "interrupt" | "stop";
+export type CodexWorkerMethod = "identity" | "status" | "inputCapabilities" | "sessionCapabilities" | "messages" | "turn" | "startTurn" | "steer" | "steerTurn" | "interrupt" | "stop";
 
 /** Internal reconnect client. A timeout is an uncertain result, never an automatic retry. */
 export class CodexWorkerClient {
@@ -151,7 +151,12 @@ export class CodexWorkerClient {
     } finally { await reader.cancel(); }
     const body = record(JSON.parse(Buffer.concat(chunks).toString("utf8")));
     if (!response.ok || !body || !Object.hasOwn(body, "result")) {
-      throw new Error(`Codex bridge request failed (${response.status})`);
+      const error = new Error(`Codex bridge request failed (${response.status})`);
+      // 409 is emitted only for pre-dispatch busy/stale admission; 405 means
+      // this old worker has no exact-turn operation. Other failures stay uncertain.
+      if (payload.method === "steerTurn" && [405, 409].includes(response.status))
+        Object.assign(error, { steeringOutcome: "not_delivered" as const });
+      throw error;
     }
     return body.result;
   }

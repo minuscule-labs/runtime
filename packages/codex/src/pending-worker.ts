@@ -188,7 +188,7 @@ class PendingCodexWorkerRuntime implements CodexWorkerRuntime {
     this.address(id); await this.current();
     if (this.stopping || this.retirementSeal || this.unavailable || await this.status(id) === "offline") throw new CodexSessionOfflineError("Codex worker is offline");
     return { version: 1, safeActivityEvents: true, interrupt: true, reconnectExisting: true,
-      interactiveAttach: false, openDiagnostic: true, liveSkillVerification: false };
+      interactiveAttach: false, openDiagnostic: true, liveSkillVerification: false, exactTurnSteering: true };
   }
 
   recordSessionEvent(code: RuntimeSessionEventCode): void { this.observations.record(code); }
@@ -261,6 +261,21 @@ class PendingCodexWorkerRuntime implements CodexWorkerRuntime {
     await this.withFence(async () => {
       if (this.stopping || this.active !== entry) throw new CodexSessionBusyError("Codex turn has settled");
       await this.allocation!.runtime.steer(this.allocation!.session.id, normalized.input);
+    });
+  }
+
+  async steerTurn(id: string, expectedTurnId: string, input: string): Promise<void> {
+    this.address(id);
+    const normalized = runtimeInput(input, undefined);
+    const entry = this.active;
+    if (!entry?.dispatched || entry.turn.id !== expectedTurnId)
+      throw new CodexSessionBusyError("Expected native turn is not ready for steering");
+    await this.withFence(async () => {
+      if (this.stopping || this.active !== entry || entry.turn.id !== expectedTurnId)
+        throw new CodexSessionBusyError("Expected turn has settled");
+      const allocation = this.allocation!;
+      if (!allocation.runtime.steerTurn) throw new Error("Exact-turn steering unavailable");
+      await allocation.runtime.steerTurn(allocation.session.id, expectedTurnId, normalized.input);
     });
   }
 
