@@ -20,7 +20,10 @@ tools, model-supplied authority fields and changed turn objects are rejected.
 An event observer's tool activity is not an authenticated invocation.
 
 Requests/results are limited to 64 KiB, declarations to 16 KiB, concurrency to
-four, and each invocation to five minutes. Abort owns request/response sockets;
+four, and each invocation defaults to five minutes. A trusted tool declaration
+can supply `timeoutMs` (a nonnegative integer); zero delegates the execution
+deadline to the authenticated host. This is launch configuration, never a model
+argument. Request-body admission and discovery remain bounded. Abort owns request/response sockets;
 turn replacement, callback revocation, caller cancellation and shutdown fence
 late results. Errors do not expose callback URLs, credentials or upstream bodies.
 Configuration does not grant the host permission to resume a stopped parent.

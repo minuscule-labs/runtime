@@ -6,7 +6,7 @@ import { mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/pro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { hostToolDefinitions, hostToolTarget, type RuntimeHostToolCall } from "@minu/runtime-core";
+import { hostToolDefinitions, hostToolTarget, HOST_TOOL_LIMITS, type RuntimeHostToolCall } from "@minu/runtime-core";
 import { createOwnedHostTools, hostToolRequest } from "../src/host-tools.js";
 import nativeHostTools from "../src/host-tools-extension.js";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -16,7 +16,7 @@ import { writeRegistration } from "../src/registry.js";
 import { readManagedSessionManifest } from "../src/managed-sessions.js";
 import { PiRpcProcess } from "../src/pi-rpc.js";
 
-const definitions = [{ name: "channels_delegate_task", description: "Delegate one focused task", inputSchema: {
+const definitions = [{ name: "channels_delegate_task", description: "Delegate one focused task", timeoutMs: 0, inputSchema: {
   type: "object", additionalProperties: false, properties: { task: { type: "string" } }, required: ["task"],
 } }];
 const token = "a".repeat(43);
@@ -42,6 +42,10 @@ async function until(check: () => boolean) {
 
 test("host declarations and private targets are bounded data, without remote schemas or remote callback hosts", () => {
   assert.deepEqual(hostToolDefinitions(definitions), definitions);
+  for (const timeoutMs of [-1, 1.5, Infinity, 2_147_483_648, "0", null])
+    assert.throws(() => hostToolDefinitions([{ ...definitions[0], timeoutMs }]));
+  const { timeoutMs: _timeout, ...defaultDefinition } = definitions[0];
+  assert.deepEqual(hostToolDefinitions([defaultDefinition]), [defaultDefinition], "omission preserves the default transport budget");
   for (const value of [[...definitions, ...definitions], [{ ...definitions[0], inputSchema: { type: "object", additionalProperties: false, $ref: "https://secret" } }],
     [{ ...definitions[0], inputSchema: { type: "object", additionalProperties: false, enum: Array(257).fill("x") } }],
     [{ ...definitions[0], token: "secret" }]]) assert.throws(() => hostToolDefinitions(value));
@@ -95,6 +99,45 @@ test("turn replacement, revocation and caller abort cancel physical upstream I/O
     turn = undefined; await assert.rejects(invoke(AbortSignal.timeout(3000)));
     assert.equal(h.calls.length, 3);
   } finally { await worker.close(); await h.close(); }
+});
+
+for (const timeoutMs of [0,25]) test(`trusted ${timeoutMs===0?"host-owned":"finite"} tool budget applies through extension and worker`, { timeout: 5000 }, async t => {
+  const originalTimeout = globalThis.setTimeout;
+  // Accelerate only the old five-minute ceiling, leaving network and cancellation timers real.
+  t.mock.method(globalThis,"setTimeout",((callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) =>
+    originalTimeout(callback, ms===HOST_TOOL_LIMITS.callMs ? 100 : ms, ...args)) as typeof setTimeout);
+  let release!: () => void, aborted=false, settled=false;
+  const h=await host(async (_call,signal)=>{
+    signal.addEventListener("abort",()=>{aborted=true;},{once:true});
+    await new Promise<void>(resolve=>{release=resolve;});return {outcome:"passed"};
+  });
+  const worker=await createOwnedHostTools({definitions:[{...definitions[0],timeoutMs}],getTurn:()=>turn});
+  const turn={operationId:"trusted-turn"};
+  const previous={origin:process.env.MINU_RUNTIME_HOST_TOOL_ORIGIN,token:process.env.MINU_RUNTIME_HOST_TOOL_TOKEN};
+  try {
+    worker.configure(h.target);
+    process.env.MINU_RUNTIME_HOST_TOOL_ORIGIN=worker.extensionTarget.origin;
+    process.env.MINU_RUNTIME_HOST_TOOL_TOKEN=worker.extensionTarget.token;
+    const tools: ToolDefinition[]=[];
+    await nativeHostTools({registerTool(tool:ToolDefinition){tools.push(tool);}} as unknown as ExtensionAPI);
+    const execution=tools[0].execute("budget-call",{},new AbortController().signal,undefined,{} as never);
+    const rejected=timeoutMs===0 ? undefined : assert.rejects(execution);
+    void execution.then(()=>{settled=true;},()=>{settled=true;});
+    await until(()=>h.calls.length===1);
+    if(timeoutMs===0){
+      await delay(150);
+      assert.equal(settled,false,"host-owned execution survives the former transport ceiling");
+      assert.equal(aborted,false);
+      release();assert.match(JSON.stringify((await execution).content),/passed/);
+    }else{
+      await rejected;await until(()=>aborted);
+    }
+  } finally {
+    release?.();
+    if(previous.origin===undefined)delete process.env.MINU_RUNTIME_HOST_TOOL_ORIGIN;else process.env.MINU_RUNTIME_HOST_TOOL_ORIGIN=previous.origin;
+    if(previous.token===undefined)delete process.env.MINU_RUNTIME_HOST_TOOL_TOKEN;else process.env.MINU_RUNTIME_HOST_TOOL_TOKEN=previous.token;
+    await worker.close();await h.close();
+  }
 });
 
 test("owner configuration uses only an existing exact managed worker and never launches or discovers a session", async () => {

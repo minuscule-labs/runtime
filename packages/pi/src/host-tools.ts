@@ -66,7 +66,7 @@ export async function createOwnedHostTools(options: {
   getTurn(): { operationId: string } | undefined;
 }): Promise<OwnedHostTools> {
   const definitions = hostToolDefinitions(options.definitions);
-  const names = new Set(definitions.map(tool => tool.name));
+  const tools = new Map(definitions.map(tool => [tool.name, tool]));
   const token = randomBytes(32).toString("base64url");
   let target: RuntimeHostToolTarget | undefined, active = 0, authority = "";
   const calls = new Set<AbortController>();
@@ -84,15 +84,19 @@ export async function createOwnedHostTools(options: {
     cancellation.signal.addEventListener("abort", () => { if (!request.complete) request.destroy(); }, { once: true });
     const abort = () => { cancellation.abort(); if (!request.complete) request.destroy(); };
     response.once("close", abort); request.once("aborted", abort);
-    const timer = setTimeout(abort, HOST_TOOL_LIMITS.callMs);
+    // Body admission is bounded even when the trusted host permits an indefinite execution.
+    let timer: ReturnType<typeof setTimeout> | undefined = setTimeout(abort, HOST_TOOL_LIMITS.callMs);
     const fence = setInterval(() => { if (options.getTurn() !== turn || target !== destination) abort(); }, 50);
     try {
       const body = await read(request);
       if (Object.keys(body).some(key => !["toolName", "toolCallId", "arguments"].includes(key))
-        || typeof body.toolName !== "string" || !names.has(body.toolName)
+        || typeof body.toolName !== "string" || !tools.has(body.toolName)
         || typeof body.toolCallId !== "string" || !body.toolCallId || body.toolCallId.length > 200
         || !body.arguments || typeof body.arguments !== "object" || Array.isArray(body.arguments)
         || options.getTurn() !== turn || cancellation.signal.aborted) throw unavailable();
+      clearTimeout(timer);
+      const timeoutMs = tools.get(body.toolName)!.timeoutMs ?? HOST_TOOL_LIMITS.callMs;
+      timer = timeoutMs === 0 ? undefined : setTimeout(abort, timeoutMs);
       const value = await hostToolRequest(destination, "/invoke", { ...body, operationId: turn.operationId }, cancellation.signal);
       if (options.getTurn() !== turn || cancellation.signal.aborted) throw unavailable();
       json(response, 200, value);

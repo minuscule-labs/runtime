@@ -12,7 +12,8 @@ export default async function nativeHostTools(pi: ExtensionAPI): Promise<void> {
     async execute(toolCallId, args, signal) {
       const cancellation = new AbortController(); const abort = () => cancellation.abort();
       signal?.addEventListener("abort", abort, { once: true });
-      const timer = setTimeout(abort, HOST_TOOL_LIMITS.callMs);
+      const timeoutMs = definition.timeoutMs ?? HOST_TOOL_LIMITS.callMs;
+      const timer = timeoutMs === 0 ? undefined : setTimeout(abort, timeoutMs);
       if (signal?.aborted) abort();
       try {
         const value = await hostToolRequest(target, "/invoke", { toolName: definition.name, toolCallId, arguments: args }, cancellation.signal);
