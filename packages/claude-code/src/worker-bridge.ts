@@ -6,6 +6,7 @@ import {
   type AgentRuntime, type AgentEvent, type RuntimeActivityEvent,
 } from "@minu/runtime-core";
 import { Queue } from "./queue.js";
+import { ClaudeCodeSteeringRejectedError } from "./turn-steering.js";
 import { ClaudeCodeSessionEventLog } from "./session-observe.js";
 import { sessionEvents, sessionIntegrations, sessionProfile, unavailableIntegrationSnapshot } from "@minu/runtime-core";
 import {
@@ -209,6 +210,25 @@ export async function createClaudeCodeWorkerBridge(options: ClaudeCodeWorkerBrid
         log.record("interrupt_requested");
         try { await control(data.expectedTurnId, () => runtime.interrupt(id)); } catch (error) { log.record("interrupt_failed"); throw error; }
         log.record("interrupt_acknowledged"); reply(response, { acknowledged: true });
+      } else if (request.method === "POST" && url.pathname === "/steer-turn") {
+        const data = await body(request), input = runtimeInput(data.input, undefined), target = turnId(data.expectedTurnId);
+        if (Object.keys(data).some(key => !["expectedTurnId", "input"].includes(key))) throw new ClaudeCodeWorkerError("invalid_steering_request", 400);
+        log.record("steer_requested");
+        try {
+          await mutate(async () => {
+            const current = await runtime.turn(id, target);
+            if (!current || current.status !== "running" || !runtime.steerTurn) throw new ClaudeCodeSteeringRejectedError();
+            await runtime.steerTurn(id, target, input.input);
+          });
+        } catch (error) {
+          log.record("steer_failed");
+          if (error instanceof ClaudeCodeSteeringRejectedError) {
+            response.setHeader("x-minu-steering-outcome", "not_delivered");
+            json(response, 409, { error: "steering_not_delivered" }); return;
+          }
+          throw error;
+        }
+        log.record("steer_acknowledged"); reply(response, { acknowledged: true });
       } else if (request.method === "POST" && url.pathname === "/steer") {
         const data = await body(request);
         const input = runtimeInput(data.input, undefined);

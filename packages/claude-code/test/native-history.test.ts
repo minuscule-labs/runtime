@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { CLAUDE_HISTORY_LIMITS, ClaudeCodeHistoryError, inspectClaudeCodeHistory } from "../src/native-history.js";
 import { nativeHistoryProvider } from "./fixtures/native-history-provider.js";
+import { CLAUDE_TURN_GUIDANCE_PREFIX } from "../src/turn-steering.js";
 
 async function fixture() {
   const root = await realpath(await mkdtemp(join(tmpdir(), "minu-claude-history-")));
@@ -36,6 +37,38 @@ function rejected(code: ClaudeCodeHistoryError["code"]) {
     return true;
   };
 }
+
+test("native hook guidance preserves the completed chain only with exact recorded context", async () => {
+  const f = await fixture();
+  try {
+    const input = f.row(), first = f.row("assistant", [{ type: "text", text: "first" }], input.uuid);
+    first.message.stop_reason = "end_turn"; first.message.id = "first";
+    const context = CLAUDE_TURN_GUIDANCE_PREFIX + "focus";
+    const attachment = f.row("attachment", undefined, first.uuid); delete attachment.message;
+    attachment.attachment = { type: "hook_additional_context", content: [context], hookEvent: "Stop", hookName: "Stop" };
+    const summary = f.row("system", undefined, attachment.uuid); delete summary.message;
+    Object.assign(summary, { subtype: "stop_hook_summary", hookCount: 1, hookAdditionalContext: [context] });
+    const answer = f.row("assistant", [{ type: "text", text: "guided" }], summary.uuid);
+    answer.message.stop_reason = "end_turn"; answer.message.id = "guided";
+    const finalSummary = f.row("system", undefined, answer.uuid); delete finalSummary.message;
+    Object.assign(finalSummary, { subtype: "stop_hook_summary", hookCount: 1, hookAdditionalContext: [] });
+    const last = { type: "last-prompt", sessionId: f.id, leafUuid: finalSummary.uuid };
+    const rows = [input, first, attachment, summary, answer, finalSummary, last];
+    await f.save(rows);
+    const completedInput = { nativeMessageId: input.uuid, fingerprint: createHash("sha256").update("hello").digest("hex"),
+      steers: [createHash("sha256").update(context).digest("hex")] };
+    const result = await inspectClaudeCodeHistory({ ...f.options, completedInput });
+    assert.equal(result.state, "present");
+    if (result.state === "present") assert.ok(result.messages.some(message => message.role === "user" && message.content === "focus"));
+    await assert.rejects(inspectClaudeCodeHistory({ ...f.options, completedInput: { ...completedInput, steers: [] } }), rejected("invalid_history"));
+    attachment.attachment.content.push(context); summary.hookAdditionalContext.push(context);
+    await f.save(rows);
+    await assert.rejects(inspectClaudeCodeHistory({ ...f.options, completedInput }), rejected("invalid_history"));
+    assert.equal((await inspectClaudeCodeHistory({ ...f.options, completedInput: { ...completedInput, steers: [...completedInput.steers, ...completedInput.steers] } })).state, "present");
+    summary.subtype = "compact_boundary"; await f.save(rows);
+    await assert.rejects(inspectClaudeCodeHistory({ ...f.options, acceptQueuedDeliveries: true }), rejected("unsupported_format"));
+  } finally { await f.cleanup(); }
+});
 
 test("exact history is normalized, bounded evidence is returned and bytes are never modified", async () => {
   const f = await fixture();

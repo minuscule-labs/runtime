@@ -1,6 +1,7 @@
 // Shared assertions over public Runtime APIs; native protocol details stay in this fixture factory.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { contractTest } from "./contracts/register.mjs";
 import { access, copyFile, chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { isAbsolute, join } from "node:path";
@@ -140,7 +141,7 @@ async function open(adapter, scenario) {
 
 for (const adapter of ["claude-code", "pi", "codex"]) {
   for (const scenario of ["question", "unknown"]) {
-    test(`${adapter}: shared refusal contract (${scenario})`, { timeout: 30_000 }, async () => {
+    contractTest(adapter, scenario === "question" ? "interactive-question-refusal" : "unknown-interaction-refusal", { timeout: 30_000 }, async () => {
       const f = await open(adapter, scenario);
       let other;
       try {
@@ -164,7 +165,7 @@ for (const adapter of ["claude-code", "pi", "codex"]) {
     });
   }
 
-  test(`${adapter}: shared nonblocking native-activity contract`, { timeout: 30_000 }, async () => {
+  contractTest(adapter, "nonblocking-activity", { timeout: 30_000 }, async () => {
     const f = await open(adapter, "healthy");
     try {
       await bounded(f.runtime.send(f.id, f.input));
@@ -175,7 +176,7 @@ for (const adapter of ["claude-code", "pi", "codex"]) {
     } finally { await f.close(); }
   });
 
-  test(`${adapter}: shared explicit-stop cancellation contract`, { timeout: 30_000 }, async () => {
+  contractTest(adapter, "stop-cancellation", { timeout: 30_000 }, async () => {
     const f = await open(adapter, "stop");
     try {
       const sending = outcome(f.runtime.send(f.id, f.input));
@@ -236,7 +237,7 @@ async function openManaged(adapter) {
 }
 
 for (const adapter of ["claude-code", "pi", "codex"]) {
-  test(`${adapter}: shared forceStopManaged contract (busy session)`, { timeout: 60_000 }, async () => {
+  contractTest(adapter, "force-stop-busy", { timeout: 60_000 }, async () => {
     const f = await openManaged(adapter);
     try {
       await bounded(f.busy());
@@ -252,7 +253,7 @@ for (const adapter of ["claude-code", "pi", "codex"]) {
     } finally { await f.close(); }
   });
 
-  test(`${adapter}: shared forceStopManaged contract (worker killed externally)`, { timeout: 60_000 }, async () => {
+  contractTest(adapter, "force-stop-lost-worker", { timeout: 60_000 }, async () => {
     const f = await openManaged(adapter);
     try {
       const group = await f.group(), native = await f.nativePid().catch(() => undefined);

@@ -6,6 +6,7 @@ import type { AgentEvent, AgentRuntime, AgentTurn, RuntimeActivityEvent } from "
 import { Queue } from "../src/queue.js";
 import { createClaudeCodeWorkerBridge } from "../src/worker-bridge.js";
 import { ClaudeCodeWorkerClient } from "../src/worker-client.js";
+import { ClaudeCodeSteeringRejectedError } from "../src/turn-steering.js";
 import { ClaudeCodeWorkerError } from "../src/worker-protocol.js";
 
 const TIMEOUT = "Fencing test timed out";
@@ -54,6 +55,10 @@ async function fixture(t: TestContext) {
       if (active) { interrupted.push(active.id); active.status = "interrupted"; active = undefined; }
     },
     async steer() { if (active) steered.push(active.id); },
+    async steerTurn(_sessionId, expectedTurnId) {
+      if (!active || active.id !== expectedTurnId) throw new ClaudeCodeSteeringRejectedError();
+      steered.push(expectedTurnId);
+    },
     events() { return events; },
     activityEvents() { return activities; },
     async stop() { events.end(); activities.end(); active = undefined; },
@@ -148,7 +153,7 @@ for (const kind of ["events", "activity"] as const) {
   });
 }
 
-for (const kind of ["interrupt", "steer"] as const) {
+for (const kind of ["interrupt", "steer", "steerTurn"] as const) {
   test(`delayed ${kind} for turn A cannot affect later turn B in the same generation`, async t => {
     const f = await fixture(t);
     let entered!: () => void, release!: () => void;
@@ -171,7 +176,7 @@ for (const kind of ["interrupt", "steer"] as const) {
     try {
       await f.client.startTurn("turn-A", "A");
       const delayed = new ClaudeCodeWorkerClient({ ...f.bridge.connection, endpoint: `http://127.0.0.1:${(proxy.address() as { port: number }).port}` }, 5_000);
-      const pending = (kind === "interrupt" ? delayed.interrupt("turn-A") : delayed.steer("turn-A", "guidance"))
+      const pending = (kind === "interrupt" ? delayed.interrupt("turn-A") : delayed[kind]("turn-A", "guidance"))
         .then(() => undefined, (error: unknown) => error);
       await bounded(enteredPromise);
       assert.equal(forwardedTarget, "turn-A");
@@ -182,7 +187,7 @@ for (const kind of ["interrupt", "steer"] as const) {
       assert.deepEqual(f.interrupted, []); assert.deepEqual(f.steered, []);
       assert.equal((await f.client.turn("turn-B"))?.status, "running");
       if (kind === "interrupt") { await f.client.interrupt("turn-B"); assert.deepEqual(f.interrupted, ["turn-B"]); }
-      else { await f.client.steer("turn-B", "current guidance"); assert.deepEqual(f.steered, ["turn-B"]); }
+      else { await f.client[kind]("turn-B", "current guidance"); assert.deepEqual(f.steered, ["turn-B"]); }
     } finally {
       release(); proxy.closeAllConnections();
       await new Promise<void>(resolve => proxy.close(() => resolve()));

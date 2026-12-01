@@ -4,12 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
 
 permissions:
   contents: read
 
 jobs:
   verify:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
@@ -26,3 +28,16 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
       - run: pnpm test
+      - name: Validate parity inventory and execution reporting
+        run: pnpm test:parity-inventory
+      - name: Verify shared adapter conformance
+        run: node test/run-headless-conformance.mjs
+        env:
+          MINU_RUNTIME_CONFORMANCE_REQUIRED: "1"
+      - name: Upload parity evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-parity-${{ matrix.os }}
+          path: dist/parity-report.json
+          if-no-files-found: error

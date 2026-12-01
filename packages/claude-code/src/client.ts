@@ -5,7 +5,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { performance } from "node:perf_hooks";
 import {
-  query, type CanUseTool, type McpServerStatus, type Query, type SDKMessage, type SDKUserMessage,
+  query, type CanUseTool, type HookCallback, type McpServerStatus, type Query, type SDKMessage, type SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import {
   runtimeInput, type AgentReasoningLevel, type AgentEvent, type AgentRuntime, type AgentSession, type AgentStartConfig,
@@ -14,6 +14,7 @@ import {
   type RuntimeIntegrationSnapshot, type RuntimeLaunchCapabilities, type RuntimeSessionCapabilities, type RuntimeSessionEvents, type RuntimeSessionProfile,
 } from "@minu/runtime-core";
 import { Queue } from "./queue.js";
+import { ClaudeCodeSteeringRejectedError, ClaudeTurnGuidance } from "./turn-steering.js";
 import { claudeCodeCapabilities, claudeCodeDiscovery, claudeCodeExpectedModels, claudeCodeSelectionOptions, claudeCodeSkillOptions, claudeCodeSupportsImages,
   validateClaudeCodeSelection, verifyClaudeCodeSelection } from "./launch-options.js";
 import { requireClaudeCodeAuth } from "./probe.js";
@@ -130,6 +131,7 @@ interface SessionState {
   events: Set<Queue<AgentEvent>>;
   activities: Set<Queue<RuntimeActivityEvent>>;
   phase?: RuntimeActivityPhase;
+  guidance: ClaudeTurnGuidance;
 }
 
 async function deadline<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
@@ -338,6 +340,7 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
       status: "idle", abort: new AbortController(), exited: deferred(),
       inputs: new Queue<Execution | Steer>(this.retention), turns: new Map(), messages: history.map(message => ({ ...message })), tools: new Map(),
       events: new Set(), activities: new Set(),
+      guidance: new ClaudeTurnGuidance(),
     };
     const canceled = () => state.abort.abort(native?.signal?.reason);
     try {
@@ -367,6 +370,11 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
             ? { settingSources: [], settings: { disableAllHooks: true }, strictMcpConfig: true, mcpServers: {}, plugins: [] }
             : { settingSources: ["user", "project", "local"] }),
           persistSession: state.persistent, includePartialMessages: true, verbatimPrompts: true,
+          hooks: {
+            UserPromptSubmit: [{ hooks: [this.steeringHook(state)] }],
+            PostToolUse: [{ hooks: [this.steeringHook(state)] }],
+            Stop: [{ hooks: [this.steeringHook(state)] }],
+          },
           spawnClaudeCodeProcess: (options) => {
             const child = spawn(options.command, options.args, {
               cwd: options.cwd, env: options.env, signal: options.signal,
@@ -412,6 +420,27 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
       this.starting.delete(id);
       native?.signal?.removeEventListener("abort", canceled);
     }
+  }
+
+  private steeringHook(state: SessionState): HookCallback {
+    return async (input, _toolUseId, options) => {
+      const execution = state.active;
+      if (options.signal.aborted || state.status !== "working" || !execution || execution.interruptRequested
+        || !execution.sending || input.session_id !== state.nativeId || input.agent_id !== undefined
+        || typeof input.prompt_id !== "string" || !NATIVE_UUID.test(input.prompt_id)) return {};
+      if (input.hook_event_name === "UserPromptSubmit") {
+        // Native acceptance, rather than a local enqueue, binds the execution.
+        if (input.prompt === execution.turn.input) state.guidance.bind(execution, input.prompt_id);
+        else state.guidance.close(execution);
+        return {};
+      }
+      if (input.hook_event_name !== "Stop" && input.hook_event_name !== "PostToolUse") return {};
+      const delivery = state.guidance.take(execution, input.prompt_id);
+      if (!delivery) return {};
+      execution.steerFingerprints.push(createHash("sha256").update(delivery.context).digest("hex"));
+      state.messages.push({ role: "user", content: delivery.messages.join("\n\n"), timestamp: Date.now() });
+      return { hookSpecificOutput: { hookEventName: input.hook_event_name, additionalContext: delivery.context } };
+    };
   }
 
   private async permissionDecision(state: SessionState, name: string, input: Record<string, unknown>, options: Parameters<CanUseTool>[2]): ReturnType<CanUseTool> {
@@ -565,6 +594,20 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
     state.inputs.push({ steer: true, uuid, text, execution });
   }
 
+  /** Accept into a verified native-hook path bound exclusively to the reviewed execution. */
+  async steerTurn(sessionId: string, expectedTurnId: string, input: string): Promise<void> {
+    if (typeof expectedTurnId !== "string" || !expectedTurnId.trim() || expectedTurnId.includes("\0") || Buffer.byteLength(expectedTurnId) > 256) {
+      throw new ClaudeCodeSteeringRejectedError();
+    }
+    { const managed = this.owned(sessionId); if (managed) return managed.steerTurn(sessionId, expectedTurnId, input); }
+    const text = runtimeInput(input, undefined).input, state = this.get(sessionId), execution = state.active;
+    if (state.status !== "working" || !execution || execution.turn.id !== expectedTurnId
+      || execution.interruptRequested || state.control || !execution.sending || !state.guidance.accepts(execution)) {
+      throw new ClaudeCodeSteeringRejectedError();
+    }
+    state.guidance.enqueue(execution, text);
+  }
+
   /** Observation only: steering messages sent during that turn (sha256), for exact history eligibility. */
   protected steerFingerprints(sessionId: string, turnId: string): string[] {
     return [...(this.get(sessionId).turns.get(turnId)?.steerFingerprints ?? [])];
@@ -613,7 +656,7 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
     { const m = this.owned(sessionId); if (m) return m.sessionCapabilities(sessionId); }
     const live = this.get(sessionId).status !== "offline";
     return { version: 1, safeActivityEvents: live, interrupt: live, reconnectExisting: false,
-      interactiveAttach: false, openDiagnostic: false, liveSkillVerification: false };
+      interactiveAttach: false, openDiagnostic: false, liveSkillVerification: false, exactTurnSteering: live && this.get(sessionId).guidance.verified };
   }
 
   async messages(sessionId: string): Promise<RuntimeMessage[]> {
@@ -766,6 +809,7 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
   private finish(state: SessionState, execution: Execution, status: AgentTurn["status"], response?: RuntimeMessage, error?: string,
     evidence: ClaudeCodeSettlementEvidence = "uncertain"): void {
     if (state.active !== execution) return;
+    state.guidance.close(execution);
     execution.permissionAbort.abort();
     execution.evidence = evidence;
     execution.turn = { ...execution.turn, status, response, error, updatedAt: new Date().toISOString() };

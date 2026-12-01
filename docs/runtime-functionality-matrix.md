@@ -1,6 +1,11 @@
 # Runtime functionality requirements
 
 **All 44 items (R01–R44) remain required.**
+
+Current shared verification and scoped adapter gaps are indexed in the
+[parity inventory](../test/contracts/parity.json) and explained in
+[adapter parity and conformance](adapter-parity.md). Source implementation,
+executed evidence, packaged availability and installed adoption remain separate.
 This is a functionality requirement checklist, not an adapter comparison. Deliver
 native R01–R41 first; R42–R44 remain required later-phase work. Missing required
 implementation is unfinished work, not optional functionality.

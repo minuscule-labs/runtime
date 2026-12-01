@@ -86,8 +86,12 @@ async function checkedFetch(
     throw new SessionOfflineError(`Could not reach Pi session ${sessionId}: ${String(error)}`);
   }
   if (!response.ok) {
-    const body = (await response.json().catch(() => ({}))) as { error?: string };
-    throw new Error(body.error ?? `Runtime request failed (${response.status})`);
+    const body = (await response.json().catch(() => ({}))) as { error?: string; steeringOutcome?: unknown };
+    const error = new Error(body.error ?? `Runtime request failed (${response.status})`);
+    if (path === "/steer-turn" && [400, 405, 409].includes(response.status) && body.steeringOutcome === "not_delivered") {
+      Object.assign(error, { steeringOutcome: "not_delivered" as const });
+    }
+    throw error;
   }
   return response;
 }
@@ -709,6 +713,16 @@ export class PiAgentRuntime implements AgentRuntime {
     }, this.options.requestTimeoutMs ?? SHORT_REQUEST_TIMEOUT_MS);
   }
 
+  async steerTurn(sessionId: string, expectedTurnId: string, input: string): Promise<void> {
+    if (typeof expectedTurnId !== "string" || !expectedTurnId.trim() || expectedTurnId.includes("\0") || Buffer.byteLength(expectedTurnId) > 256) {
+      throw Object.assign(new Error("Expected Runtime turn is required"), { steeringOutcome: "not_delivered" as const });
+    }
+    const text = runtimeInput(input, undefined).input;
+    await checkedFetch(sessionId, "/steer-turn", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ expectedTurnId, input: text }),
+    }, this.options.requestTimeoutMs ?? SHORT_REQUEST_TIMEOUT_MS);
+  }
+
   async interrupt(sessionId: string): Promise<void> {
     await checkedFetch(sessionId, "/interrupt", { method: "POST" }, this.options.requestTimeoutMs ?? SHORT_REQUEST_TIMEOUT_MS);
   }
@@ -755,6 +769,7 @@ export class PiAgentRuntime implements AgentRuntime {
       interactiveAttach: candidate.interactiveAttach as boolean,
       openDiagnostic: candidate.openDiagnostic as boolean,
       liveSkillVerification: candidate.liveSkillVerification as boolean,
+      exactTurnSteering: candidate.exactTurnSteering === true,
     };
   }
 
