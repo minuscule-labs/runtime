@@ -8,11 +8,12 @@ import {
   query, type CanUseTool, type McpServerStatus, type Query, type SDKMessage, type SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import {
-  runtimeInput, type AgentReasoningLevel, type AgentEvent, type AgentRuntime, type AgentSession, type AgentStartConfig,
+  hostToolDefinitions, hostToolTarget, type HostToolExecution, type RuntimeHostToolTarget, runtimeInput, type AgentReasoningLevel, type AgentEvent, type AgentRuntime, type AgentSession, type AgentStartConfig,
   type AgentStatus, type AgentTurn, type ManagedAgentSession, type ManagedSessionSummary, type RuntimeActivityEvent, type RuntimeActivityPhase,
   type RuntimeActivityOptions, type RuntimeImageContent, type RuntimeMessage,
   type RuntimeIntegrationSnapshot, type RuntimeLaunchCapabilities, type RuntimeSessionCapabilities, type RuntimeSessionEvents, type RuntimeSessionProfile,
 } from "@minu/runtime-core";
+import { CLAUDE_HOST_TOOL_MAX_CALL_MS, ClaudeCodeHostTools, claudeCodeHostToolsSupported } from "./host-tools.js";
 import { Queue } from "./queue.js";
 import { claudeCodeCapabilities, claudeCodeDiscovery, claudeCodeExpectedModels, claudeCodeSelectionOptions, claudeCodeSkillOptions, claudeCodeSupportsImages,
   validateClaudeCodeSelection, verifyClaudeCodeSelection } from "./launch-options.js";
@@ -89,6 +90,7 @@ function deferred() {
 interface Steer { steer: true; uuid: string; text: string; execution: Execution }
 
 interface Execution {
+  hostExecution: HostToolExecution;
   turn: AgentTurn;
   images: RuntimeImageContent[];
   /** Native message ids / sha256 of steering messages delivered during this turn (their result frames may carry the id). */
@@ -105,6 +107,7 @@ interface Execution {
 }
 
 interface SessionState {
+  hostTools?: ClaudeCodeHostTools;
   session: AgentSession;
   nativeId: string;
   persistent: boolean;
@@ -154,6 +157,7 @@ async function privateNativeDirectory(path: string, create = false): Promise<voi
 
 /** In-process owned sessions. No managed lifecycle, recovery, attachment, or automatic replay. */
 export class ClaudeCodeAgentRuntime implements AgentRuntime {
+  readonly hostToolCapabilities = Object.freeze({ unboundedWait: false, maxCallMs: CLAUDE_HOST_TOOL_MAX_CALL_MS });
   private sessions = new Map<string, SessionState>();
   /** Owner-per-call managed API: one durable controller per owner, created lazily; ids learn their owner on start/resume/get/list. */
   private managers = new Map<string, import("./managed-runtime.js").ClaudeCodeManagedRuntime>();
@@ -262,7 +266,7 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
   protected async launch(config: AgentStartConfig, native?: ClaudeCodeNativeLaunch): Promise<AgentSession> {
     if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("Invalid Claude Code launch configuration");
     if (native !== undefined && (!native || typeof native !== "object" || Array.isArray(native))) throw new Error("Invalid persistent Claude Code launch");
-    config = { ...config };
+    config = { ...config, ...(config.hostTools !== undefined ? { hostTools: hostToolDefinitions(config.hostTools) } : {}) };
     native = native && { ...native };
     native?.signal?.throwIfAborted();
     if (config.systemPrompt !== undefined && config.appendSystemPrompt !== undefined) {
@@ -341,6 +345,7 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
     };
     const canceled = () => state.abort.abort(native?.signal?.reason);
     try {
+      if (config.hostTools?.length) state.hostTools = new ClaudeCodeHostTools(config.hostTools, state.nativeId);
       native?.signal?.addEventListener("abort", canceled, { once: true });
       native?.signal?.throwIfAborted();
       state.query = query({
@@ -366,6 +371,11 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
           ...(this.options.isolateConfiguration
             ? { settingSources: [], settings: { disableAllHooks: true }, strictMcpConfig: true, mcpServers: {}, plugins: [] }
             : { settingSources: ["user", "project", "local"] }),
+          ...(state.hostTools ? {
+            mcpServers: { [state.hostTools.serverName]: state.hostTools.server },
+            allowedTools: [...(claudeCodePermissionOptions(policy, this.options.tools).allowedTools ?? []),
+              ...state.hostTools.invoker.definitions.map(tool => `mcp__${state.hostTools!.serverName}__${tool.name}`)],
+          } : {}),
           persistSession: state.persistent, includePartialMessages: true, verbatimPrompts: true,
           spawnClaudeCodeProcess: (options) => {
             const child = spawn(options.command, options.args, {
@@ -388,6 +398,7 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
       // Consume independently of event subscribers; their speed cannot stall native work.
       void this.consume(state);
       const initialized = await deadline(state.query.initializationResult(), this.startupMs, "Claude Code startup timed out");
+      if (state.hostTools && !claudeCodeHostToolsSupported(initialized.claude_code_version)) throw new ClaudeCodeUnsupportedVersionError();
       native?.signal?.throwIfAborted();
       const discovery = claudeCodeDiscovery(initialized);
       verifyClaudeCodeSelection(config, discovery);
@@ -512,11 +523,13 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
     if (state.active || state.control) throw new Error("Claude Code session is busy");
     while (state.turns.size >= this.retention) state.turns.delete(state.turns.keys().next().value!);
     const now = new Date().toISOString();
+    const permissionAbort = new AbortController();
     const execution: Execution = {
+      hostExecution: { operationId: turnId, signal: permissionAbort.signal },
       turn: { id: turnId, status: "running", input: normalized.input, createdAt: now, updatedAt: now },
       images: normalized.images, steerIds: new Set(), steerFingerprints: [],
       digest, nativeId: (nativeMessageId ?? randomUUID()) as ReturnType<typeof randomUUID>, sending: false, written: deferred(), done: deferred(),
-      interruptRequested: false, permissionAbort: new AbortController(), evidence: "uncertain",
+      interruptRequested: false, permissionAbort, evidence: "uncertain",
     };
     state.turns.set(turnId, execution);
     state.active = execution;
@@ -650,6 +663,17 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
     }
   }
 
+  async configureHostTools(managedSessionId: string, ownerId: string, target: RuntimeHostToolTarget | undefined): Promise<void> {
+    const manager = await this.manager(ownerId);
+    await manager.configureHostTools(managedSessionId, ownerId, target);
+  }
+  /** Internal owned-worker entry point; its bridge supplies owner/generation admission. */
+  async configureNativeHostTools(sessionId: string, target: RuntimeHostToolTarget | undefined): Promise<void> {
+    const state = this.get(sessionId);
+    if (!state.hostTools || state.status === "offline") throw new Error("Native host tool unavailable");
+    state.hostTools.configure(target === undefined ? undefined : hostToolTarget(target));
+  }
+
   async stop(sessionId: string): Promise<void> {
     { const m = this.owned(sessionId); if (m) return m.suspend(sessionId, this.managedOwners.get(sessionId)!); }
     const state = this.get(sessionId);
@@ -741,6 +765,7 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
         state.messages.push({ role: "tool", content, toolName, timestamp: Date.now() });
         this.emit(state, { type: "tool_completed", toolCallId: block.tool_use_id, toolName, isError: block.is_error === true });
         state.tools.delete(block.tool_use_id);
+        state.hostTools?.forget(block.tool_use_id);
       }
     } else if (message.type === "result") {
       if (execution.interruptRequested) this.finish(state, execution, "interrupted", undefined, undefined, "native");
@@ -758,6 +783,7 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
 
   private toolStarted(state: SessionState, id: string, name: string): void {
     if (state.tools.has(id)) return;
+    if (state.active) state.hostTools?.observe(id, name, state.active.hostExecution);
     state.tools.set(id, name);
     this.emit(state, { type: "tool_started", toolCallId: id, toolName: name });
     this.activity(state, "using_tools");
@@ -771,6 +797,7 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
     execution.turn = { ...execution.turn, status, response, error, updatedAt: new Date().toISOString() };
     state.active = undefined;
     state.tools.clear();
+    state.hostTools?.clear();
     execution.written.resolve();
     execution.done.resolve();
     if (status === "completed") this.emit(state, { type: "turn_completed", operationId: execution.turn.id });
@@ -784,6 +811,7 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
     this.setStatus(state, "offline");
     if (state.active) this.finish(state, state.active, interrupted ? "interrupted" : "failed", undefined, reason,
       state.active.sending ? "uncertain" : "undispatched");
+    state.hostTools?.close();
     state.inputs.end();
     for (const queue of state.events) queue.end();
     for (const queue of state.activities) queue.end();

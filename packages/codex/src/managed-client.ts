@@ -1,3 +1,4 @@
+import { hostToolTarget, type RuntimeHostToolTarget } from "@minu/runtime-core";
 import { randomUUID } from "node:crypto";
 import type { AgentEvent, AgentStartConfig, AgentStatus, AgentTurn, ManagedAgentSession, ManagedSessionSummary, RuntimeImageContent, RuntimeSessionProfile, RuntimeSessionEvents } from "@minu/runtime-core";
 import { SESSION_PROFILE_LIMITS, SESSION_EVENTS_LIMITS, sessionProfile, sessionEvents } from "@minu/runtime-core";
@@ -158,6 +159,17 @@ export class CodexManagedClient {
       }
       return summaries;
     } catch { throw new Error("Codex managed inventory is unavailable: invalid or unsafe saved data"); }
+  }
+
+  async configureHostTools(id: string, ownerId: string, target: RuntimeHostToolTarget | undefined): Promise<void> {
+    const value = target === undefined ? null : hostToolTarget(target);
+    const connection = await this.observationConnection(id, ownerId);
+    if (!connection) throw new Error("Native host tool unavailable");
+    const client = new CodexWorkerClient(connection);
+    await client.verifyIdentity();
+    await client.request("configureHostTools", { target: value });
+    const current = await this.observationConnection(id, ownerId);
+    if (!current || JSON.stringify(current) !== JSON.stringify(connection)) throw new Error("Native host tool authority changed");
   }
 
   private async observationConnection(id: string, ownerId: string): Promise<CodexWorkerConnection | undefined> {

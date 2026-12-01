@@ -1,3 +1,4 @@
+import { hostToolDefinitions } from "@minu/runtime-core";
 import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
 import type { AgentReasoningLevel, AgentStartConfig, RuntimeLaunchCapabilities } from "@minu/runtime-core";
@@ -15,6 +16,7 @@ export function reasoning(value: unknown): AgentReasoningLevel | undefined {
   return CODEX_REASONING.includes(level as AgentReasoningLevel) ? level as AgentReasoningLevel : undefined;
 }
 export function validateCodexConfig(config: AgentStartConfig): void {
+  if (config?.hostTools !== undefined) hostToolDefinitions(config.hostTools);
   if (!config || typeof config !== "object" || Array.isArray(config)
     || (config.systemPrompt !== undefined && typeof config.systemPrompt !== "string")
     || (config.appendSystemPrompt !== undefined && typeof config.appendSystemPrompt !== "string")

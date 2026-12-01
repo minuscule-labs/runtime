@@ -1,3 +1,4 @@
+import { hostToolDefinitions } from "@minu/runtime-core";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, realpath, rename, rm, rmdir, unlink } from "node:fs/promises";
@@ -258,6 +259,7 @@ function validate(value: CodexManagedManifest): void {
   identity(value.ownerId);
   validateRegistration(value);
   const config = value.launchConfig;
+  if (config?.hostTools !== undefined) hostToolDefinitions(config.hostTools);
   const native = value.native;
   const nativeValid = native && typeof native === "object" && !Array.isArray(native)
     && (native.state === "bound"
@@ -285,7 +287,7 @@ function validate(value: CodexManagedManifest): void {
     || (config.reasoningLevel !== undefined && !LEVELS.includes(config.reasoningLevel))
     || (config.model !== undefined && (!config.model || typeof config.model.provider !== "string"
       || !config.model.provider.trim() || typeof config.model.id !== "string" || !config.model.id.trim()))
-    || Object.keys(config).some(key => !["cwd", "systemPrompt", "appendSystemPrompt", "model", "reasoningLevel", "skillIds"].includes(key))) {
+    || Object.keys(config).some(key => !["cwd", "systemPrompt", "appendSystemPrompt", "model", "reasoningLevel", "skillIds", "hostTools"].includes(key))) {
     throw new Error("Invalid Codex managed launch policy");
   }
   if (value.version === 5 && Object.hasOwn(value, "processDomain")) validateProcessDomain(value.processDomain!, value);

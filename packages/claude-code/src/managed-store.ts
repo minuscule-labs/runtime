@@ -1,3 +1,4 @@
+import { hostToolDefinitions } from "@minu/runtime-core";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, realpath, rename, rm } from "node:fs/promises";
@@ -227,6 +228,7 @@ function validate(value: ClaudeCodeManagedManifest): void {
   identity(value.ownerId);
   identity(value.generation);
   const config = value.launchConfig;
+  if (config?.hostTools !== undefined) hostToolDefinitions(config.hostTools);
   const native = value.native;
   const policy = value.policy;
   if (![3, 4, 5].includes(value.version) || value.runtime !== "claude-code"
@@ -240,7 +242,7 @@ function validate(value: ClaudeCodeManagedManifest): void {
     || !validDispatch(value.lastDispatch) || (native.state !== "bound" && value.lastDispatch.state !== "none")
     || !record(policy) || !validPolicy(policy, value.version)
     || !record(config) || !normalizedPath(config.cwd)
-    || !keys(config, ["cwd", "systemPrompt", "appendSystemPrompt", "model", "reasoningLevel", "skillIds"])
+    || !keys(config, ["cwd", "systemPrompt", "appendSystemPrompt", "model", "reasoningLevel", "skillIds", "hostTools"])
     || (config.systemPrompt !== undefined && typeof config.systemPrompt !== "string")
     || (config.appendSystemPrompt !== undefined && typeof config.appendSystemPrompt !== "string")
     || (config.systemPrompt !== undefined && config.appendSystemPrompt !== undefined)

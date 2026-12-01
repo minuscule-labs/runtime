@@ -1,3 +1,4 @@
+import { hostToolDefinitions, hostToolTarget, type RuntimeHostToolTarget } from "@minu/runtime-core";
 import { randomUUID } from "node:crypto";
 import { lstat, realpath } from "node:fs/promises";
 import type { Socket } from "node:net";
@@ -9,6 +10,7 @@ import { runtimeInput, type AgentRuntime, type AgentStartConfig, type ManagedAge
 import { CLAUDE_CODE_FORBIDDEN_ENV, ClaudeCodeAuthRequiredError, ClaudeCodeNotInstalledError, ClaudeCodeUnsupportedVersionError, claudeCodeNativeEnvironment, resolveClaudeCodeConfigRoot } from "./native-config.js";
 import { claudeCodeCapabilities, validateClaudeCodeSelection, verifyClaudeCodeSelection } from "./launch-options.js";
 import { resolveClaudeCodePermissions, type ClaudeCodePermissions } from "./permissions.js";
+import { claudeCodeHostToolsSupported } from "./host-tools.js";
 import { requireClaudeCodeAuth } from "./probe.js";
 import { ClaudeCodeManagedStore, type ClaudeCodeManagedManifest } from "./managed-store.js";
 import { decodeClaudeCodeWorkerBootstrap, type ClaudeCodeWorkerBootstrap } from "./worker-entry.js";
@@ -138,10 +140,11 @@ export class ClaudeCodeManagedRuntime implements AgentRuntime {
     return this.guard(async () => {
       this.owner(ownerId);
       config = structuredClone(config);
-      if (!config || typeof config !== "object" || Array.isArray(config) || Object.keys(config).some(key => !["cwd", "systemPrompt", "appendSystemPrompt", "model", "reasoningLevel", "skillIds"].includes(key))
+      if (!config || typeof config !== "object" || Array.isArray(config) || Object.keys(config).some(key => !["cwd", "systemPrompt", "appendSystemPrompt", "model", "reasoningLevel", "skillIds", "hostTools"].includes(key))
         || (config.systemPrompt !== undefined && config.appendSystemPrompt !== undefined)
         || [config.systemPrompt, config.appendSystemPrompt].some(value => value !== undefined && typeof value !== "string")) throw unavailable();
       validateClaudeCodeSelection(config);
+      if (config.hostTools !== undefined) hostToolDefinitions(config.hostTools);
       const cwd = await realpath(config.cwd ?? process.cwd()), entry = await this.host(), id = randomUUID(), generation = randomUUID();
       if (!(await lstat(cwd)).isDirectory()) throw unavailable();
       // Reuse the real preflight decoder BEFORE creating launch metadata.
@@ -150,6 +153,7 @@ export class ClaudeCodeManagedRuntime implements AgentRuntime {
       // BEFORE any manifest or worker exists.
       const probe = await requireClaudeCodeAuth({ cwd, executable: this.nativeOptions.executable, env: claudeCodeNativeEnvironment(this.nativeOptions.env),
         startupTimeoutMs: this.nativeOptions.startupTimeoutMs, shutdownTimeoutMs: this.nativeOptions.shutdownTimeoutMs, isolate: this.options.isolateConfiguration });
+      if (config.hostTools?.length && !claudeCodeHostToolsSupported(probe.version)) throw new ClaudeCodeUnsupportedVersionError();
       // Unsupported model/effort/skills are refused, never silently replaced, and before any manifest exists.
       verifyClaudeCodeSelection(config, probe);
       const policy = resolveClaudeCodePermissions(this.options.permissions);
@@ -271,6 +275,16 @@ export class ClaudeCodeManagedRuntime implements AgentRuntime {
       await this.nativeRoot(m);
       const live = await this.live(id), abort = AbortSignal.any([AbortSignal.timeout(2_000), ...(signal ? [signal] : [])]);
       return read(live.client, abort);
+    });
+  }
+  configureHostTools(id: string, ownerId: string, target: RuntimeHostToolTarget | undefined): Promise<void> {
+    return this.guard(async () => {
+      this.owner(ownerId);
+      const value = target === undefined ? undefined : hostToolTarget(target);
+      const live = await this.live(id);
+      await live.client.configureHostTools(value);
+      const current = await this.live(id);
+      if (JSON.stringify(current.registration) !== JSON.stringify(live.registration)) throw unavailable();
     });
   }
   inspectSessionProfile(id: string, ownerId: string, options: { signal?: AbortSignal } = {}) { return this.observe(id, ownerId, options.signal, (client, signal) => client.inspectProfile(signal)); }

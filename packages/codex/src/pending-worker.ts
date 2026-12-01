@@ -1,3 +1,4 @@
+import { hostToolTarget, type RuntimeHostToolTarget } from "@minu/runtime-core";
 import type { AgentEvent, AgentSession, AgentStatus, AgentTurn, RuntimeImageContent, RuntimeInputCapabilities, RuntimeSessionCapabilities, RuntimeSessionProfile, RuntimeSessionEvents, RuntimeSessionEventCode, RuntimeMessage } from "@minu/runtime-core";
 import { runtimeInput, sessionProfile } from "@minu/runtime-core";
 import { CodexNativeStartupCleanupError, CodexInputRejectedError, CodexSessionBusyError, CodexSessionOfflineError, type CodexAgentRuntimeOptions } from "./client.js";
@@ -56,6 +57,7 @@ function copyTurn(turn: AgentTurn): AgentTurn {
 class PendingCodexWorkerRuntime implements CodexWorkerRuntime {
   private readonly turns = new Map<string, PreparedTurn>();
   private active?: PreparedTurn;
+  private hostTarget?: RuntimeHostToolTarget;
   private allocation?: CodexNativeAllocation;
   private allocating?: Promise<CodexNativeAllocation>;
   private nativeStop?: Promise<void>;
@@ -83,6 +85,16 @@ class PendingCodexWorkerRuntime implements CodexWorkerRuntime {
     this.allocation = allocation;
     this.retention = options.turnRetentionLimit ?? 1_000;
     if (!Number.isSafeInteger(this.retention) || this.retention < 1) throw new Error("Invalid Codex turn retention");
+  }
+
+  async configureNativeHostTools(id: string, target: RuntimeHostToolTarget | undefined): Promise<void> {
+    this.address(id);
+    await this.withFence(async () => {
+      const current = await this.current();
+      if (!current.launchConfig.hostTools?.length || this.stopping || this.unavailable) throw new Error("Native host tool unavailable");
+      this.hostTarget = target === undefined ? undefined : hostToolTarget(target);
+      if (this.allocation) await this.allocation.runtime.configureNativeHostTools(this.allocation.session.id, this.hostTarget);
+    });
   }
 
   private address(id: string): void {
@@ -529,6 +541,7 @@ class PendingCodexWorkerRuntime implements CodexWorkerRuntime {
         });
         this.allocation = await this.allocating;
         this.forwarding = this.forwardNative();
+        if (this.hostTarget) await this.allocation.runtime.configureNativeHostTools(this.allocation.session.id, this.hostTarget);
       }
       let rejected: CodexInputRejectedError | undefined;
       await this.withFence(async () => {

@@ -47,10 +47,13 @@ function complete(status = "completed", commentaryOnly = false, answer = `Answer
 }
 
 createInterface({ input: process.stdin }).on("line", (line) => {
-  const frame = JSON.parse(line) as { id?: string; method?: string; params?: Record<string, unknown> };
+  const frame = JSON.parse(line) as { id?: string | number; result?: { success: boolean; contentItems: unknown[] }; method?: string; params?: Record<string, unknown> };
   log(frame);
   const { id, method, params = {} } = frame;
   const result = (value: unknown) => emit({ id, result: value });
+  if (method === undefined && id === 700) {
+    complete("completed", false, frame.result?.success ? "Continued after native host result" : "Native host tool denied"); return;
+  }
   if (method === "initialize") {
     if (scenario === "hang" || scenario === "hang-ignore-term") return;
     if (scenario === "invalid-json") { process.stdout.write("not json\n"); return; }
@@ -178,6 +181,12 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     notification("turn/completed", { threadId: "native-thread", turn: { id: "stale-native-turn", status: "completed", items: [] } });
     if (scenario === "early-completion") { complete(); result({ turn }); return; }
     if (scenario === "slow-start") { setTimeout(() => result({ turn }), 40); return; }
+    if (scenario.startsWith("host-tools")) {
+      const call = { id: 700, method: "item/tool/call", params: { threadId: scenario === "host-tools-wrong-thread" ? "another-thread" : "native-thread",
+        turnId: nativeId, callId: "native-call", namespace: null, tool: "channels_delegate_task", arguments: { task: "narrow" } } };
+      if (scenario === "host-tools-early") { emit(call); result({ turn }); } else { result({ turn }); emit(call); }
+      return;
+    }
     result({ turn });
     if (scenario === "reroute") {
       notification("model/rerouted", { threadId: "native-thread", turnId: nativeId, fromModel: openedModel, toModel: "replacement-model", reason: "test" });
