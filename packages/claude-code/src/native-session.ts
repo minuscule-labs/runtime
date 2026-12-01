@@ -35,7 +35,7 @@ class NativeRuntime extends ClaudeCodeAgentRuntime {
 export async function openClaudeCodeNativeSession(
   config: AgentStartConfig, native: ClaudeCodeNativeOpen, options: ClaudeCodeRuntimeOptions = {},
 ): Promise<{
-  runtime: AgentRuntime;
+  runtime: AgentRuntime & Pick<ClaudeCodeAgentRuntime, "configureNativeHostTools">;
   session: AgentSession;
   startMappedTurn(turnId: string, input: string, nativeMessageId: string, images?: RuntimeImageContent[]): Promise<AgentTurn>;
   /** sha256 of steering messages sent during that turn. */

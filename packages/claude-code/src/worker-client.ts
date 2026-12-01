@@ -1,3 +1,4 @@
+import { hostToolTarget, type RuntimeHostToolTarget } from "@minu/runtime-core";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type {
@@ -23,6 +24,9 @@ export class ClaudeCodeWorkerClient {
       || url.username || url.password || url.pathname !== "/" || url.search || url.hash) throw new ClaudeCodeWorkerError("invalid_endpoint", 400);
     if (!Number.isSafeInteger(requestMs) || requestMs < 1 || requestMs > 2_147_483_647) throw new ClaudeCodeWorkerError("invalid_deadline", 400);
     this.connection = { ...connection, endpoint: url.origin };
+  }
+  async configureHostTools(target: RuntimeHostToolTarget | undefined): Promise<void> {
+    workerAcknowledgment(await this.request("/host-tools", { target: target === undefined ? null : hostToolTarget(target) }));
   }
   private headers(): Record<string, string> {
     const value = this.connection;

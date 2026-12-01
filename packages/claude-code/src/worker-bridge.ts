@@ -1,3 +1,4 @@
+import { hostToolTarget } from "@minu/runtime-core";
 import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -188,6 +189,14 @@ export async function createClaudeCodeWorkerBridge(options: ClaudeCodeWorkerBrid
       } else if (request.method === "GET" && url.pathname === "/activity") {
         await options.admit(async () => { if (!runtime.activityEvents) throw new ClaudeCodeWorkerError("activity_unavailable", 404); });
         await stream(response, activities, undefined, activityEnded);
+      } else if (request.method === "POST" && url.pathname === "/host-tools") {
+        const data = await body(request);
+        if (Object.keys(data).length !== 1 || !Object.hasOwn(data, "target")) throw new ClaudeCodeWorkerError("invalid_host_target", 400);
+        await mutate(async () => {
+          if (!runtime.configureHostTools) throw new ClaudeCodeWorkerError("host_tools_unavailable", 503);
+          await runtime.configureHostTools(id, options.ownerId, data.target === null ? undefined : hostToolTarget(data.target));
+        });
+        reply(response, { acknowledged: true });
       } else if (request.method === "POST" && url.pathname === "/turns") {
         const data = await body(request);
         const input = runtimeInput(data.input, data.images);

@@ -6,7 +6,7 @@ import type {
   RuntimeActivityEvent, RuntimeActivityOptions, RuntimeImageContent, RuntimeInputCapabilities,
   RuntimeMessage, RuntimeSessionCapabilities, RuntimeLaunchCapabilities, RuntimeSessionProfile, RuntimeSessionEvents,
 } from "@minu/runtime-core";
-import { runtimeInput, RUNTIME_INPUT_LIMITS, sessionProfile } from "@minu/runtime-core";
+import { HostToolInvoker, hostToolDefinitions, type RuntimeHostToolTarget, runtimeInput, RUNTIME_INPUT_LIMITS, sessionProfile } from "@minu/runtime-core";
 import { finalResponse, normalizeCodexItem, toolName } from "./messages.js";
 import { CodexRpcProcess, CodexRpcResponseError, record, type CodexNotification, type CodexRpcOptions } from "./rpc.js";
 import { readNativeHistory, readNativeCheckpoint, type CodexHistoryCheckpoint, validateNativeResume, validateNativeThreadId } from "./native-resume.js";
@@ -92,6 +92,8 @@ class EventStream implements AsyncIterableIterator<AgentEvent> {
 }
 
 interface Execution {
+  hostExecution: { operationId: string; signal: AbortSignal };
+  hostAbort: AbortController;
   turn: AgentTurn;
   fingerprint: string;
   hasImages: boolean;
@@ -105,6 +107,7 @@ interface Execution {
 }
 
 interface Session {
+  hostTools?: HostToolInvoker;
   public: AgentSession;
   rpc: CodexRpcProcess;
   threadId: string;
@@ -258,13 +261,16 @@ export class CodexAgentRuntime implements AgentRuntime {
       if (session) this.offline(session, error);
     };
     try {
-      await rpc.initialize();
+      await rpc.initialize(Boolean(config.hostTools?.length));
       await requireCodexAuth(rpc);
       const sandbox = this.options.sandbox ?? "read-only";
       if (threadId) await validateNativeResume(rpc, threadId, cwd);
       const overrides = config.skillIds === undefined ? {} : await skillOverrides(rpc, cwd, config.skillIds);
       const method = threadId ? "thread/resume" : "thread/start";
       const response = record(await rpc.request(method, {
+        ...(config.hostTools?.length && !threadId ? { dynamicTools: hostToolDefinitions(config.hostTools).map(({ timeoutMs: _timeout, ...tool }) => ({
+          type: "function", ...tool, deferLoading: false,
+        })) } : {}),
         ...(threadId ? { threadId, excludeTurns: true } : managedCreation ? { ephemeral: false } : {}),
         cwd, approvalPolicy: "never", sandbox,
         ...(config.systemPrompt !== undefined ? { baseInstructions: config.systemPrompt } : {}),
@@ -300,7 +306,22 @@ export class CodexAgentRuntime implements AgentRuntime {
         ...(typeof response.reasoningEffort === "string" ? { effort: response.reasoningEffort } : {}),
         state: "idle", stopping: false, turns: new Map(), history, streams: new Set(),
       };
+      if (config.hostTools?.length) session.hostTools = new HostToolInvoker(config.hostTools);
       const live = session;
+      if (session.hostTools) rpc.onToolCall = async params => {
+        const execution = live.active;
+        if (!execution || live.stopping || params.threadId !== live.threadId) throw new Error("Native host tool unavailable");
+        // Turn-start acknowledgment can trail a native request. It does not depend on this callback.
+        await execution.started;
+        if (live.active !== execution || execution.turn.status !== "running" || !execution.nativeId
+          || params.turnId !== execution.nativeId || (params.namespace !== undefined && params.namespace !== null)
+          || typeof params.tool !== "string" || typeof params.callId !== "string" || !record(params.arguments)) {
+          throw new Error("Native host tool unavailable");
+        }
+        const result = await live.hostTools!.invoke(execution.hostExecution, params.tool, params.callId, record(params.arguments)!);
+        if (live.active !== execution || execution.hostExecution.signal.aborted) throw new Error("Native host tool unavailable");
+        return { success: true, contentItems: [{ type: "inputText", text: JSON.stringify(result) }] };
+      };
       rpc.onNotification = (event) => this.notification(live, event);
       this.sessions.set(publicSession.id, session);
       return { ...publicSession };
@@ -310,6 +331,17 @@ export class CodexAgentRuntime implements AgentRuntime {
       if (error instanceof CodexRpcResponseError) throw new Error("Codex native launch request failed");
       throw error;
     }
+  }
+
+  async configureHostTools(managedSessionId: string, ownerId: string, target: RuntimeHostToolTarget | undefined): Promise<void> {
+    await this.managed.configureHostTools(managedSessionId, ownerId, target);
+  }
+
+  /** Internal owned-worker configuration; public owner authorization occurs in its bridge. */
+  async configureNativeHostTools(sessionId: string, target: RuntimeHostToolTarget | undefined): Promise<void> {
+    const session = this.session(sessionId);
+    if (!session.hostTools || session.stopping || session.state === "offline") throw new Error("Native host tool unavailable");
+    session.hostTools.configure(target);
   }
 
   async send(sessionId: string, input: string, images?: RuntimeImageContent[]): Promise<void> {
@@ -371,6 +403,7 @@ export class CodexAgentRuntime implements AgentRuntime {
     const execution = this.working(session);
     await execution.started;
     if (session.active !== execution || !execution.nativeId) return;
+    execution.hostAbort.abort();
     await session.rpc.request("turn/interrupt", { threadId: session.threadId, turnId: execution.nativeId });
     // Only the native terminal notification settles work; acknowledgment is not completion.
   }
@@ -427,6 +460,8 @@ export class CodexAgentRuntime implements AgentRuntime {
     if (this.managed.has(sessionId)) return this.managed.stop(sessionId);
     const session = this.session(sessionId);
     session.stopping = true;
+    session.hostTools?.close();
+    session.active?.hostAbort.abort();
     this.setStatus(session, "offline");
     await session.rpc.stop();
   }
@@ -453,7 +488,9 @@ export class CodexAgentRuntime implements AgentRuntime {
     if (images.length && session.metadata?.images !== true) throw new CodexInputRejectedError(session.metadata?.images === false ? "Codex model does not support images" : "Codex model vision support is unverified");
     const now = new Date().toISOString();
     let settle!: () => void;
+    const hostAbort = new AbortController();
     const execution: Execution = {
+      hostAbort, hostExecution: { operationId: id, signal: hostAbort.signal },
       turn: { id, input, status: "running", createdAt: now, updatedAt: now }, fingerprint, hasImages: images.length > 0,
       buffered: [], bufferedBytes: 0, items: new Map(), started: Promise.resolve(),
       done: new Promise((resolve) => { settle = resolve; }), settle: () => settle(),
@@ -553,6 +590,7 @@ export class CodexAgentRuntime implements AgentRuntime {
 
   private finish(session: Session, execution: Execution, status: AgentTurn["status"], error?: string): void {
     if (execution.turn.status !== "running") return;
+    execution.hostAbort.abort();
     execution.turn.status = status;
     execution.turn.updatedAt = new Date().toISOString();
     if (error && execution.hasImages) error = "Codex image turn failed";

@@ -1,3 +1,4 @@
+import { hostToolTarget, type RuntimeHostToolTarget } from "@minu/runtime-core";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -43,7 +44,7 @@ async function readBody(request: IncomingMessage): Promise<Record<string, unknow
 }
 
 export type CodexWorkerRuntime = Pick<AgentRuntime, "status" | "messages" | "turn" | "startTurn" | "steer" | "interrupt" | "stop"> & Partial<Pick<AgentRuntime, "steerTurn" | "events" | "inputCapabilities" | "sessionCapabilities" | "inspectSessionProfile" | "inspectSessionEvents">>
-  & { recordSessionEvent?(code: RuntimeSessionEventCode): void };
+  & { configureNativeHostTools?(id: string, target: RuntimeHostToolTarget | undefined): Promise<void>; recordSessionEvent?(code: RuntimeSessionEventCode): void };
 
 /** Internal RPC boundary only; no discovery, persistence, native resume, or managed API. */
 export async function createCodexWorkerBridge(
@@ -186,7 +187,7 @@ export async function createCodexWorkerBridge(
       }
       const body = await readBody(request);
       if (stopping) throw new BridgeError(409, "Codex worker is stopping");
-      if (Object.keys(body).some(key => !["method", "turnId", "input", ...(body.method === "startTurn" ? ["images"] : [])].includes(key))) {
+      if (Object.keys(body).some(key => !["method", "turnId", "input", ...(body.method === "startTurn" ? ["images"] : []), ...(body.method === "configureHostTools" ? ["target"] : [])].includes(key))) {
         throw new BridgeError(400, "Unsupported bridge argument");
       }
       const text = (key: "turnId" | "input") => {
@@ -201,6 +202,10 @@ export async function createCodexWorkerBridge(
       switch (body.method) {
         case "identity": result = { version: 1, ...identity, pid: process.pid,
           ...(claimId !== undefined ? { claimId } : {}) }; break;
+        case "configureHostTools":
+          if (!runtime.configureNativeHostTools || Object.keys(body).some(key => !["method", "target"].includes(key))) throw new BridgeError(400, "Unsupported host tool configuration");
+          await runtime.configureNativeHostTools(session.id, body.target === null ? undefined : hostToolTarget(body.target));
+          result = { acknowledged: true }; break;
         case "status": result = await runtime.status(session.id); break;
         case "inputCapabilities":
           if (!runtime.inputCapabilities) throw new BridgeError(503, "Live input capabilities unavailable");

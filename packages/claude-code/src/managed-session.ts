@@ -1,3 +1,4 @@
+import { hostToolTarget, type RuntimeHostToolTarget } from "@minu/runtime-core";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
@@ -74,6 +75,7 @@ class ManagedSession implements AgentRuntime {
   private nativeActivityTask?: Promise<void>;
   private activityHealthy = true;
   private active?: Execution;
+  private hostTarget?: RuntimeHostToolTarget;
   private phase?: RuntimeActivityEvent["phase"];
 
   constructor(private readonly store: ClaudeCodeManagedStore, scope: ClaudeCodeWorkerRegistrationScope, options: ClaudeCodeManagedSessionOptions["nativeOptions"] = {}) {
@@ -213,6 +215,7 @@ class ManagedSession implements AgentRuntime {
       this.native = await openClaudeCodeNativeSession(context.manifest.launchConfig,
         mode === "create" ? { ...common, mode, firstInput: firstInput! } : { ...common, mode }, this.options);
       this.openingUnknown = false;
+      if (this.hostTarget) await this.native.runtime.configureNativeHostTools(this.session.id, this.hostTarget);
     })();
     this.opening = opening;
     try { await opening; } finally { this.opening = undefined; this.openingAbort = undefined; }
@@ -311,6 +314,12 @@ class ManagedSession implements AgentRuntime {
     if (!this.native || this.stopped || this.unavailable) return unavailableIntegrationSnapshot("unavailable");
     try { return projectClaudeCodeIntegrations(await this.native.integrations(), this.workerId); }
     catch { return unavailableIntegrationSnapshot("unavailable"); }
+  }
+  async configureHostTools(id: string, ownerId: string, target: RuntimeHostToolTarget | undefined): Promise<void> {
+    const context = this.current(id);
+    if (ownerId !== this.scope.ownerId || !context.manifest.launchConfig.hostTools?.length || this.stopped || this.unavailable) throw new Error("Native host tool unavailable");
+    this.hostTarget = target === undefined ? undefined : hostToolTarget(target);
+    if (this.native) await this.native.runtime.configureNativeHostTools(id, this.hostTarget);
   }
   async steer(id: string, input: string): Promise<void> {
     this.current(id);

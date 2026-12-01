@@ -7,7 +7,7 @@ import { BoundedEvents, checkedEvent, EVENT_LIMITS } from "./event-stream.js";
 
 export interface CodexWorkerEvents extends AsyncIterableIterator<AgentEvent> { readonly ready: Promise<void> }
 
-export type CodexWorkerMethod = "identity" | "status" | "inputCapabilities" | "sessionCapabilities" | "messages" | "turn" | "startTurn" | "steer" | "steerTurn" | "interrupt" | "stop";
+export type CodexWorkerMethod = "configureHostTools" | "identity" | "status" | "inputCapabilities" | "sessionCapabilities" | "messages" | "turn" | "startTurn" | "steer" | "steerTurn" | "interrupt" | "stop";
 
 /** Internal reconnect client. A timeout is an uncertain result, never an automatic retry. */
 export class CodexWorkerClient {
@@ -121,7 +121,7 @@ export class CodexWorkerClient {
     if (await this.send("/force-stop", {}, timeoutMs) !== null) throw new Error("Invalid Codex force-stop acknowledgment");
   }
 
-  async request<T = unknown>(method: CodexWorkerMethod, args: { turnId?: string; input?: string; images?: RuntimeImageContent[] } = {}): Promise<T> {
+  async request<T = unknown>(method: CodexWorkerMethod, args: { turnId?: string; input?: string; images?: RuntimeImageContent[]; target?: import("@minu/runtime-core").RuntimeHostToolTarget | null } = {}): Promise<T> {
     return await this.send("/rpc", { ...args, method }) as T;
   }
 

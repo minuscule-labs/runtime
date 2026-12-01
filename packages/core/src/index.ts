@@ -190,6 +190,8 @@ export interface AgentRuntime {
   sessionCapabilities?(sessionId: string): Promise<RuntimeSessionCapabilities>;
   /** Configure callbacks on the exact existing owned worker. No start/resume/discovery or persisted credentials. */
   configureHostTools?(managedSessionId: string, ownerId: string, target: RuntimeHostToolTarget | undefined): Promise<void>;
+  /** Native adapter restriction. Omission preserves the original host-owned deadline contract. */
+  readonly hostToolCapabilities?: { unboundedWait: boolean; maxCallMs?: number };
   /** Inspect an existing exact-owner managed worker. No start/resume/discovery or stored-data mutation. */
   inspectSessionProfile?(managedSessionId: string, ownerId: string, options?: { signal?: AbortSignal }): Promise<RuntimeSessionProfile | undefined>;
   /** Read current integrations from the exact-owner existing worker. Missing method means unsupported, not absent integrations. */
@@ -206,3 +208,6 @@ export interface AgentRuntime {
   stop(sessionId: string): Promise<void>;
 }
 export { readBootIdentity, readProcessGroup, bootChanged, processGroupAbsent, terminateVerifiedGroup, type VerifiedTerminationOptions } from "./process-recovery.js";
+
+export { hostToolRequest } from "./host-tool-request.js";
+export { HostToolInvoker, type HostToolExecution } from "./host-tool-invoker.js";

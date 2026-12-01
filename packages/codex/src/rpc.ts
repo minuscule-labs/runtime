@@ -50,6 +50,8 @@ export class CodexRpcProcess {
   private readonly shutdownTimeoutMs: number;
   onNotification: (event: CodexNotification) => void = () => {};
   onFailure: (error: Error) => void = () => {};
+  onToolCall?: (params: Record<string, unknown>) => Promise<unknown>;
+  private toolRequests = 0;
 
   constructor(cwd: string, options: CodexRpcOptions = {}) {
     this.requestTimeoutMs = options.requestTimeoutMs ?? 15_000;
@@ -78,10 +80,10 @@ export class CodexRpcProcess {
     });
   }
 
-  async initialize(): Promise<void> {
+  async initialize(hostTools = false): Promise<void> {
     await this.request("initialize", {
       clientInfo: { name: "minu_runtime", title: "MinuRuntime", version: "0.0.1" },
-      capabilities: { experimentalApi: false, requestAttestation: false },
+      capabilities: { experimentalApi: hostTools, requestAttestation: false },
     });
     this.notify("initialized");
   }
@@ -183,6 +185,20 @@ export class CodexRpcProcess {
   private handle(frame: Record<string, unknown>): void {
     if (typeof frame.method === "string") {
       if (frame.id !== undefined) {
+        if (frame.method === "item/tool/call" && this.onToolCall) {
+          if ((typeof frame.id !== "string" && typeof frame.id !== "number") || this.toolRequests >= 4) {
+            this.abort(new Error("Invalid Codex host tool request; session stopped")); return;
+          }
+          this.toolRequests++;
+          // Never await a host callback in the framing loop: controls and notifications must drain.
+          void this.onToolCall(record(frame.params) ?? {}).then(
+            result => { if (!this.failure && !this.stopPromise) this.write({ id: frame.id, result }); },
+            () => { if (!this.failure && !this.stopPromise) this.write({ id: frame.id, result: {
+              success: false, contentItems: [{ type: "inputText", text: "Native host tool unavailable; inspect the task and retry only the original requestId and brief" }],
+            } }); },
+          ).finally(() => { this.toolRequests--; });
+          return;
+        }
         // There is no approval/user-input surface in Runtime yet. An error response
         // plus process shutdown refuses even unknown future interactive methods.
         this.write({ id: frame.id, error: { code: -32601, message: "Interactive requests are unsupported by MinuRuntime" } });
