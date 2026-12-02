@@ -32,7 +32,10 @@ test("worker response projections reject malformed contracts and discard unreque
   assert.throws(() => workerMessage({ role: "reasoning", content: "PRIVATE" }), ClaudeCodeWorkerError);
   assert.equal(workerCapabilities(null), null);
   const capabilities = { version: 1, safeActivityEvents: true, interrupt: true, reconnectExisting: true,
-    interactiveAttach: false, openDiagnostic: false, liveSkillVerification: false };
+    interactiveAttach: false, openDiagnostic: false, liveSkillVerification: false, exactTurnSteering: false };
   assert.deepEqual(workerCapabilities({ ...capabilities, nativePath: "PRIVATE" }), capabilities);
+  assert.equal(workerCapabilities({ ...capabilities, exactTurnSteering: true })?.exactTurnSteering, true);
+  assert.equal(workerCapabilities({ ...capabilities, exactTurnSteering: undefined })?.exactTurnSteering, false);
+  assert.equal(workerCapabilities({ ...capabilities, exactTurnSteering: "true" })?.exactTurnSteering, false);
   assert.throws(() => workerCapabilities({ ...capabilities, interrupt: "true" }), ClaudeCodeWorkerError);
 });

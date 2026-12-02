@@ -20,10 +20,9 @@ import {
 } from "./managed-sessions.js";
 import { BoundedDiagnosticLog, openLocalDiagnosticFile, resolveLocalDiagnosticOpener } from "./diagnostic.js";
 import { createPiBridgeServer, SessionBusyError, type PiBridgeServer } from "./server.js";
+import { nativeQueueState, PiSteeringRejectedError, settleOwnedTurn, steerOwnedTurn, type PiSteeringTurn } from "./turn-steering.js";
 
-interface PendingTurn {
-  operationId: string;
-  dispatched: boolean;
+interface PendingTurn extends PiSteeringTurn {
   resolve(): void;
   reject(error: Error): void;
 }
@@ -80,6 +79,8 @@ let registrationId: string | undefined;
 let status: AgentStatus = "offline";
 let pending: PendingTurn | undefined;
 let shuttingDown = false;
+let queueVerified = false;
+let unavailable = false;
 const diagnosticLog = new BoundedDiagnosticLog(logFile);
 
 async function log(text: string): Promise<void> {
@@ -87,11 +88,34 @@ async function log(text: string): Promise<void> {
 }
 
 function publishStatus(next: AgentStatus): void {
+  if ((unavailable || shuttingDown) && next !== "offline") return;
   if (status === next) return;
   status = next;
   if (sessionId) {
     bridge?.publish({ type: "status", sessionId, status, timestamp: new Date().toISOString() });
   }
+}
+
+function finishTurn(completed: PendingTurn, error?: Error): void {
+  if (completed.nativeSettled) return;
+  // Close steering admission before any await, including prompt-preflight failure.
+  const settling = queueVerified && completed.dispatched ? settleOwnedTurn(rpc!, completed, sessionId!) : Promise.resolve();
+  completed.nativeSettled = true;
+  void settling.then(() => {
+    if (pending !== completed || shuttingDown) return;
+    pending = undefined;
+    if (error) completed.reject(error);
+    else {
+      bridge?.publish({ type: "turn_completed", sessionId: sessionId!, operationId: completed.operationId, timestamp: new Date().toISOString() });
+      completed.resolve();
+    }
+    publishStatus("idle");
+  }, () => {
+    unavailable = true;
+    if (pending === completed) pending = undefined;
+    completed.reject(new Error("Pi native guidance queue is unverified; explicit worker recovery is required"));
+    publishStatus("offline");
+  });
 }
 
 function handleEvent(event: RpcEvent): void {
@@ -104,11 +128,10 @@ function handleEvent(event: RpcEvent): void {
   else if (event.type === "agent_settled") {
     const completed = pending;
     if (completed) {
-      bridge?.publish({ type: "turn_completed", sessionId, operationId: completed.operationId, timestamp });
-      pending = undefined;
-      completed.resolve();
+      finishTurn(completed);
+    } else if (!unavailable) {
+      publishStatus("idle");
     }
-    publishStatus("idle");
   } else if (event.type === "message_update") {
     const update = event.assistantMessageEvent as Record<string, unknown> | undefined;
     if (update?.type === "text_delta" && typeof update.delta === "string") {
@@ -149,10 +172,10 @@ async function supportsImages(): Promise<boolean> {
 }
 
 async function inject(input: string, operationId: string, images?: RuntimeImageContent[]): Promise<void> {
-  if (!rpc || status !== "idle" || pending) throw new SessionBusyError("Pi session is working");
+  if (!rpc || unavailable || shuttingDown || status !== "idle" || pending) throw new SessionBusyError("Pi session is unavailable or working");
   return new Promise<void>((resolve, reject) => {
     // Reserve the operation before any capability await so cancellation can own it.
-    const turn: PendingTurn = { operationId, dispatched: false, resolve, reject };
+    const turn: PendingTurn = { operationId, dispatched: false, accepted: false, canceling: false, nativeSettled: false, steering: new Set(), resolve, reject };
     pending = turn;
     publishStatus("working");
     bridge?.publish({
@@ -168,11 +191,10 @@ async function inject(input: string, operationId: string, images?: RuntimeImageC
       if (!supported) throw new Error("Image input is not supported by the active Pi model");
       turn.dispatched = true;
       await rpc!.request("prompt", { message: input, ...(images?.length ? { images } : {}) });
+      if (pending === turn && !turn.nativeSettled) turn.accepted = true;
     })().catch((error) => {
       if (pending !== turn) return;
-      pending = undefined;
-      publishStatus("idle");
-      reject(error instanceof Error ? error : new Error(String(error)));
+      finishTurn(turn, error instanceof Error ? error : new Error(String(error)));
     });
   });
 }
@@ -181,7 +203,15 @@ async function steer(input: string): Promise<void> {
   if (!rpc || status !== "working" || !pending?.dispatched) {
     throw new SessionBusyError("Pi session must be working to steer it");
   }
-  await rpc.request("steer", { message: input });
+  if (queueVerified) await steerTurn(pending.operationId, input);
+  else await rpc.request("steer", { message: input });
+}
+
+async function steerTurn(expectedTurnId: string, input: string): Promise<void> {
+  if (!rpc || unavailable || shuttingDown || status !== "working" || !queueVerified) {
+    throw new PiSteeringRejectedError("Expected Pi turn is unavailable");
+  }
+  await steerOwnedTurn(rpc, () => pending, expectedTurnId, input);
 }
 
 async function interrupt(): Promise<void> {
@@ -195,6 +225,7 @@ async function interrupt(): Promise<void> {
     canceled.resolve();
     return;
   }
+  if (pending) pending.canceling = true;
   await rpc.request("abort");
 }
 
@@ -270,6 +301,11 @@ async function main(): Promise<void> {
   const state = (await rpc.request("get_state")) as Record<string, unknown>;
   if (typeof state.sessionId !== "string") throw new Error("Pi RPC did not return a session id");
   sessionId = state.sessionId;
+  const initialQueue = nativeQueueState(state, sessionId);
+  if (initialQueue && (initialQueue.working || initialQueue.pending !== 0)) {
+    throw new Error("Owned Pi startup requires a verified idle native input queue");
+  }
+  queueVerified = initialQueue !== undefined;
   status = state.isStreaming === true ? "working" : "idle";
   registrationId = runtimeSessionId ?? sessionId;
   await log("");
@@ -288,6 +324,7 @@ async function main(): Promise<void> {
     send: inject,
     supportsImages,
     steer,
+    ...(queueVerified ? { steerTurn } : {}),
     interrupt,
     openDiagnostic: diagnosticOpener
       ? () => openLocalDiagnosticFile(logFile, diagnosticOpener)

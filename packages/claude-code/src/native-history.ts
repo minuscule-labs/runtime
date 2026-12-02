@@ -4,6 +4,7 @@ import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import type { RuntimeMessage } from "@minu/runtime-core";
+import { CLAUDE_TURN_GUIDANCE_PREFIX } from "./turn-steering.js";
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 export const CLAUDE_HISTORY_LIMITS = Object.freeze({
@@ -28,12 +29,12 @@ export interface ClaudeCodeHistoryOptions {
   signal?: AbortSignal;
   /** The root is the user's native Claude Code configuration (not Runtime-private storage). */
   nativeRoot?: boolean;
-  /** Managed sessions can be steered: accept the engine's queued_command deliveries (structure-only reads) instead of failing closed. */
+  /** Structure-only reads can retain recorded stream/hook guidance from earlier settled turns. */
   acceptQueuedDeliveries?: boolean;
   /** Extra clean-resume check against an ALREADY committed completed dispatch.
    * Never derives caller settlement; requires pinned end_turn + final leaf materialization. */
   completedInput?: { nativeMessageId: string; fingerprint: string;
-    /** sha256 of each steering message Runtime recorded for this dispatch. Only these queued deliveries may appear mid-turn. */
+    /** sha256 of each recorded stream guidance or delivered hook context for this dispatch. */
     steers?: string[] };
 }
 export type ClaudeCodeHistorySnapshot =
@@ -209,7 +210,15 @@ async function parse(bytes: Buffer, options: ClaudeCodeHistoryOptions): Promise<
   let queued: string | null | undefined, dequeued: string | null | undefined;
   // Steering: the enqueue/remove pair and queued_command delivery of messages Runtime itself recorded for this dispatch.
   let steerQueued: string | undefined, steerRemoved: string | undefined;
-  const steers = new Set(options.completedInput?.steers ?? []);
+  const steers = new Map<string, number>();
+  for (const hash of options.completedInput?.steers ?? []) steers.set(hash, (steers.get(hash) ?? 0) + 1);
+  const consumeSteer = (text: string) => {
+    const hash = createHash("sha256").update(text).digest("hex"), count = steers.get(hash) ?? 0;
+    if (!count) return false;
+    if (count === 1) steers.delete(hash); else steers.set(hash, count - 1);
+    return true;
+  };
+  let hookContexts: string[] | undefined;
   let imageMetaOk = false;
   // Chain order, so a final last-prompt may name the committed input or any LATER row of its own response.
   const order = new Map<string, number>(); let matchedOrdinal = -1;
@@ -232,7 +241,8 @@ async function parse(bytes: Buffer, options: ClaudeCodeHistoryOptions): Promise<
     }
     if (row.sessionId !== options.nativeSessionId || (row.cwd !== undefined && row.cwd !== options.canonicalCwd)) reject("invalid_history");
     if (row.version !== undefined && !claudeCodeVersionSupported(row.version)) reject("unsupported_format");
-    if (!CHAIN.has(row.type as string)) {
+    const hookSummary = row.type === "system" && row.subtype === "stop_hook_summary";
+    if (!CHAIN.has(row.type as string) && !hookSummary) {
       if (row.uuid !== undefined || row.parentUuid !== undefined) reject("unsupported_format");
       // A future bookkeeping row type is tolerated only while it is plainly not conversation: no chain identity (checked above),
       // no message and no role/content. Known types keep their exact handling below; unknown chain types are never tolerated.
@@ -269,12 +279,43 @@ async function parse(bytes: Buffer, options: ClaudeCodeHistoryOptions): Promise<
       continue;
     }
     if (!claudeCodeVersionSupported(row.version) || row.isCompactSummary === true) reject("unsupported_format");
-    if (row.cwd !== options.canonicalCwd || row.isSidechain !== false || row.teamName !== undefined
+    if (row.cwd !== options.canonicalCwd || (row.isSidechain !== false && !(hookSummary && row.isSidechain === undefined)) || row.teamName !== undefined
       || typeof row.uuid !== "string" || !UUID.test(row.uuid) || seen.has(row.uuid)
       || row.parentUuid !== parent || typeof row.timestamp !== "string" || !Number.isFinite(Date.parse(row.timestamp))) reject("invalid_history");
     seen.add(row.uuid as string); order.set(row.uuid as string, order.size);
     parent = row.uuid as string;
+    if (hookSummary) {
+      if (row.message !== undefined || row.role !== undefined || row.content !== undefined
+        || !Number.isSafeInteger(row.hookCount) || (row.hookCount as number) < 0 || (row.hookCount as number) > 1024
+        || !Array.isArray(row.hookAdditionalContext) || row.hookAdditionalContext.length > 1024
+        || row.hookAdditionalContext.some(value => typeof value !== "string" || Buffer.byteLength(value) > CLAUDE_HISTORY_LIMITS.textBytes)) reject("unsupported_format");
+      const contexts = (row.hookAdditionalContext as string[]).filter(text => text.startsWith(CLAUDE_TURN_GUIDANCE_PREFIX));
+      if (options.completedInput && matchedInput && contexts.some(text => !hookContexts?.includes(text))) reject("invalid_history");
+      hookContexts = undefined;
+      if (options.completedInput && terminal) {
+        if (row.parentUuid !== terminal) reject("invalid_history");
+        terminal = row.uuid as string; terminalResponse = undefined;
+      }
+      continue;
+    }
     if (row.type === "attachment") {
+      if (object(row.attachment) && row.attachment.type === "hook_additional_context"
+        && Array.isArray(row.attachment.content)
+        && row.attachment.content.some(text => typeof text === "string" && text.startsWith(CLAUDE_TURN_GUIDANCE_PREFIX))) {
+        const content = row.attachment.content;
+        if (!options.acceptQueuedDeliveries && !options.completedInput) reject("unsupported_format");
+        if (!["Stop", "PostToolUse"].includes(String(row.attachment.hookEvent)) || !content.length || content.length > 64
+          || content.some(text => typeof text !== "string" || !text.startsWith(CLAUDE_TURN_GUIDANCE_PREFIX)
+            || Buffer.byteLength(text) > CLAUDE_HISTORY_LIMITS.textBytes)) reject("unsupported_format");
+        if (options.completedInput && matchedInput) {
+          if (content.some(text => !consumeSteer(text as string))) reject("invalid_history");
+          if (terminal && (row.attachment.hookEvent !== "Stop" || row.parentUuid !== terminal)) reject("invalid_history");
+          terminal = undefined; terminalResponse = undefined;
+        }
+        hookContexts = content as string[];
+        for (const context of hookContexts) append("user", context.slice(CLAUDE_TURN_GUIDANCE_PREFIX.length), Date.parse(row.timestamp as string));
+        continue;
+      }
       if (object(row.attachment) && row.attachment.type === "queued_command") {
         // Only a mid-turn delivery of a steering message Runtime recorded (exact text, once), never new input after the tail.
         const prompt = row.attachment.prompt;
@@ -283,7 +324,7 @@ async function parse(bytes: Buffer, options: ClaudeCodeHistoryOptions): Promise<
           && (typeof row.attachment.source_uuid !== "string" || !UUID.test(row.attachment.source_uuid)))) reject("unsupported_format");
         // Structure-only reads (resume, messages) just validate it; the completed-input check requires an exact recorded delivery.
         if (options.completedInput && (terminal || steerRemoved !== prompt
-          || (matchedInput && !steers.delete(createHash("sha256").update(prompt).digest("hex"))))) reject("unsupported_format");
+          || (matchedInput && !consumeSteer(prompt)))) reject("unsupported_format");
         steerRemoved = undefined;
         continue;
       }

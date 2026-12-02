@@ -192,6 +192,7 @@ test("live session capabilities are versioned, allowlisted, and session-verified
       interactiveAttach: false,
       openDiagnostic: false,
       liveSkillVerification: false,
+      exactTurnSteering: false,
     });
   } finally {
     await capable.close();

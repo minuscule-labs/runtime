@@ -4,6 +4,8 @@ MinuRuntime is a small, harness-neutral execution layer for live agent sessions.
 
 Runtime does not provide shared communication, durable session analytics, remote networking, or workflow orchestration. MinuChannels, MinuSessionStore, MinuLink, and MinuOrchestrator consume Runtime as an independent capability.
 
+See [adapter parity and conformance](docs/adapter-parity.md) for shared verification, current gaps and focused test commands.
+
 ## Packages
 
 - `core` — normalized `AgentRuntime`, lifecycle, status, events, messages, and start configuration.
@@ -422,9 +424,14 @@ For caller-selected exact-turn guidance, require both `steerTurn` and a live
 `sessionCapabilities(sessionId).exactTurnSteering === true`. Pass the stable
 Runtime turn id returned by `startTurn`; never substitute a later active turn or
 fall back to session-only `steer`. Codex carries this target through its
-managed-worker boundary to the native expected-turn operation. Older workers, Pi
-and Claude Code do not advertise this capability: their native session-only
-guidance delivery has no verified expected-turn check. Resolution means adapter acceptance, not proof the model
+managed-worker boundary to the native expected-turn operation. Owned Pi RPC workers
+use reviewed execution identity, native prompt acceptance and a verified empty-queue
+barrier before admitting later input; see [Pi exact-turn steering](docs/pi-exact-turn-steering.md).
+Claude Code uses verified native prompt-ID hooks, keeping guidance out of its streaming
+user-input queue; see [Claude exact-turn steering](docs/claude-exact-turn-steering.md).
+Older workers, attached Pi sessions and native producers without verified targeting
+evidence do not advertise this capability.
+Resolution means adapter acceptance, not proof the model
 applied the guidance. A timeout is an uncertain result and must not be replayed
 automatically. Applications that need durable request receipts supply them above
 Runtime; this method does not add an exactly-once request ledger.

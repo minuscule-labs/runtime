@@ -6,6 +6,7 @@ import type {
   RuntimeInputCapabilities, RuntimeMessage, RuntimeSessionCapabilities,
 } from "@minu/runtime-core";
 import { runtimeInput, sessionEvents, sessionIntegrations, sessionProfile, type RuntimeIntegrationSnapshot, type RuntimeSessionEvents, type RuntimeSessionProfile } from "@minu/runtime-core";
+import { ClaudeCodeSteeringRejectedError } from "./turn-steering.js";
 import {
   CLAUDE_WORKER_LIMITS as LIMITS, ClaudeCodeWorkerError, turnId, unseal,
   workerAcknowledgment, workerActivity, workerCapabilities, workerEvent, workerIdentity, workerMessage, workerStatus, workerToken, workerTurn,
@@ -42,6 +43,8 @@ export class ClaudeCodeWorkerClient {
     if (!response.ok) {
       // Never echo a server body/native error, or consume an unlimited error response.
       await response.body?.cancel();
+      if (path === "/steer-turn" && [400, 405, 409].includes(response.status)
+        && response.headers.get("x-minu-steering-outcome") === "not_delivered") throw new ClaudeCodeSteeringRejectedError();
       throw new ClaudeCodeWorkerError(`http_${response.status}`, response.status);
     }
     return response;
@@ -122,6 +125,10 @@ export class ClaudeCodeWorkerClient {
   async steer(expectedTurnId: string, input: string, signal?: AbortSignal): Promise<void> {
     runtimeInput(input, undefined);
     workerAcknowledgment(await this.request("/steer", { expectedTurnId: turnId(expectedTurnId), input }, signal));
+  }
+  async steerTurn(expectedTurnId: string, input: string, signal?: AbortSignal): Promise<void> {
+    runtimeInput(input, undefined);
+    workerAcknowledgment(await this.request("/steer-turn", { expectedTurnId: turnId(expectedTurnId), input }, signal));
   }
   /** One-way idle-only quiesce. Busy refusal does not stop the session; after
    * admission, new input stays fenced even if acknowledgment/shutdown is lost.

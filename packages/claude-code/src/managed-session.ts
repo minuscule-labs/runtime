@@ -16,13 +16,14 @@ import { claudeCodeSupportsImages } from "./launch-options.js";
 import { requireClaudeCodePolicy } from "./worker-lifecycle.js";
 import { turnId as callerTurnId } from "./worker-protocol.js";
 import { Queue } from "./queue.js";
+import { ClaudeCodeSteeringRejectedError } from "./turn-steering.js";
 import { CLAUDE_CODE_FORBIDDEN_ENV, claudeCodeNativeEnvironment, resolveClaudeCodeConfigRoot } from "./native-config.js";
 
 type NativeHandle = Awaited<ReturnType<typeof openClaudeCodeNativeSession>>;
 // One facade per physical worker epoch, even after failed initialization or stop.
 const claimed = new Set<string>();
 interface Admission { lease: ClaudeCodeManifestLease; manifest: ClaudeCodeManagedManifest; active: boolean }
-interface Execution { turn: AgentTurn; fingerprint: string; imagesDigest: string; steers: string[]; identity?: ClaudeCodeDispatchIdentity }
+interface Execution { turn: AgentTurn; fingerprint: string; imagesDigest: string; identity?: ClaudeCodeDispatchIdentity }
 export interface ClaudeCodeManagedSessionOptions {
   store: ClaudeCodeManagedStore;
   scope: ClaudeCodeWorkerRegistrationScope;
@@ -179,7 +180,7 @@ class ManagedSession implements AgentRuntime {
     // Lifetime-bounded ledger: never evict an accepted ID then silently reuse it.
     if (this.turns.size >= this.retention) throw new Error("Managed Claude Code worker turn-retention lifetime is exhausted");
     const now = new Date().toISOString();
-    const execution: Execution = { fingerprint, imagesDigest, steers: [], turn: { id: turnId, input: normalized.input, status: "running", createdAt: now, updatedAt: now } };
+    const execution: Execution = { fingerprint, imagesDigest, turn: { id: turnId, input: normalized.input, status: "running", createdAt: now, updatedAt: now } };
     this.turns.set(turnId, execution); this.active = execution;
     this.emit({ type: "turn_started", operationId: turnId }); this.statusEvent(); this.activity({ phase: "working", observedAt: now });
     try {
@@ -266,7 +267,7 @@ class ManagedSession implements AgentRuntime {
     const evidence = this.native.evidence(turn.id);
     if (evidence === "native" || evidence === "undispatched") {
       try {
-        context.manifest = await context.lease.settleDispatch(context.manifest.revision, this.scope.generation, execution.identity, turn.status, execution.steers);
+        context.manifest = await context.lease.settleDispatch(context.manifest.revision, this.scope.generation, execution.identity, turn.status, this.native.steers(turn.id));
         this.finish(execution, turn);
         return;
       } catch { /* A terminal result without confirmed persistence is not durable settlement. */ }
@@ -303,7 +304,8 @@ class ManagedSession implements AgentRuntime {
   async sessionCapabilities(id: string) {
     const live = await this.status(id) !== "offline";
     return { version: 1 as const, safeActivityEvents: live && this.activityHealthy, interrupt: live, reconnectExisting: live,
-      interactiveAttach: false, openDiagnostic: false, liveSkillVerification: false };
+      interactiveAttach: false, openDiagnostic: false, liveSkillVerification: false,
+      exactTurnSteering: live && (await this.native?.runtime.sessionCapabilities?.(id))?.exactTurnSteering === true };
   }
   /** Bounded, presentation-safe observations of the live engine. Nothing is promised before the lazy native opening. */
   async inspectSessionProfile(id: string): Promise<RuntimeSessionProfile> {
@@ -326,9 +328,16 @@ class ManagedSession implements AgentRuntime {
     if (this.stopped || this.unavailable) throw new Error("Managed Claude Code session is offline");
     const execution = this.active, text = runtimeInput(input, undefined).input;
     if (!execution?.identity || !this.native) throw new Error("Claude Code session has no running turn to steer");
-    // Record BEFORE the native write: only recorded steering deliveries may appear in history at settlement.
-    execution.steers.push(createHash("sha256").update(text).digest("hex"));
+    // The native handle records stream writes and delivered hook contexts for settlement.
     await this.native.runtime.steer(id, text);
+  }
+  async steerTurn(id: string, expectedTurnId: string, input: string): Promise<void> {
+    this.current(id);
+    const execution = this.active, text = runtimeInput(input, undefined).input;
+    if (this.stopped || this.unavailable || !execution?.identity || execution.turn.id !== expectedTurnId || !this.native?.runtime.steerTurn) {
+      throw new ClaudeCodeSteeringRejectedError();
+    }
+    await this.native.runtime.steerTurn(id, expectedTurnId, text);
   }
   async interrupt(id: string): Promise<void> {
     this.current(id);

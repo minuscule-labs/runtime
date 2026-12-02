@@ -20,6 +20,7 @@ import { ClaudeCodeWorkerClient } from "./worker-client.js";
 import { workerIdentity, type ClaudeCodeWorkerConnection } from "./worker-protocol.js";
 import { recoverClaudeCodeWorker } from "./worker-recovery.js";
 import { claudeCodeCleanHistory, claudeCodeLiveWorker, prepareClaudeCodeResume, suspendClaudeCodeWorker } from "./worker-lifecycle.js";
+import { ClaudeCodeSteeringRejectedError } from "./turn-steering.js";
 
 export interface ClaudeCodeManagedRuntimeOptions {
   /** One exact owner per controller instance. Never discovers another owner's sessions. */
@@ -41,9 +42,9 @@ export interface ClaudeCodeManagedRuntimeOptions {
   timeoutMs?: number;
 }
 const unavailable = () => new Error("Claude Code managed operation unavailable");
-/** The only public errors that stay distinguishable: callers show a login/install/update state for them. */
+/** Preserve fixed setup errors and explicit pre-dispatch steering refusals; redact everything else. */
 const publicError = (error: unknown) => error instanceof ClaudeCodeAuthRequiredError || error instanceof ClaudeCodeNotInstalledError
-  || error instanceof ClaudeCodeUnsupportedVersionError ? error : unavailable();
+  || error instanceof ClaudeCodeUnsupportedVersionError || error instanceof ClaudeCodeSteeringRejectedError ? error : unavailable();
 
 /** Durable controller. Native owns its loop/tools/auth and (unless isolated) its configuration. Forced recovery is explicit
  * (forceStopManaged/destroy) and absence-proven; no transcript repair, input replay or durable turn ledger. */
@@ -259,6 +260,13 @@ export class ClaudeCodeManagedRuntime implements AgentRuntime {
       const text = runtimeInput(input, undefined).input, live = await this.live(id), dispatch = live.manifest.lastDispatch;
       if (dispatch.state !== "dispatching") throw unavailable();
       await live.client.steer(dispatch.turnId, text);
+    });
+  }
+  steerTurn(id: string, expectedTurnId: string, input: string): Promise<void> {
+    return this.guard(async () => {
+      const text = runtimeInput(input, undefined).input, live = await this.live(id), dispatch = live.manifest.lastDispatch;
+      if (dispatch.state !== "dispatching" || dispatch.turnId !== expectedTurnId) throw new ClaudeCodeSteeringRejectedError();
+      await live.client.steerTurn(expectedTurnId, text);
     });
   }
   interrupt(id: string) {

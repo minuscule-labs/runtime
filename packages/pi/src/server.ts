@@ -12,6 +12,7 @@ import type {
 } from "@minu/runtime-core";
 import { sessionProfile, SESSION_PROFILE_LIMITS, SESSION_EVENTS_LIMITS, sessionIntegrations, SESSION_INTEGRATIONS_LIMITS, type RuntimeIntegrationSnapshot, runtimeInput, RuntimeInputError, RUNTIME_INPUT_LIMITS } from "@minu/runtime-core";
 import { SessionEventLog } from "./session-events.js";
+import { PiSteeringRejectedError } from "./turn-steering.js";
 import { hostToolTarget, type RuntimeHostToolTarget } from "@minu/runtime-core";
 
 const MAX_INPUT_BYTES = 1024 * 1024;
@@ -27,6 +28,8 @@ export interface PiBridgeServerOptions {
   /** Must reflect the active model; absent adapters reject image input. */
   supportsImages?(): Promise<boolean>;
   steer?(input: string): Promise<void>;
+  /** Owned native writer must fence later input through settlement and pending-queue verification. */
+  steerTurn?(expectedTurnId: string, input: string): Promise<void>;
   interrupt?(): Promise<void>;
   openDiagnostic?(): Promise<void>;
   getMessages?(): Promise<RuntimeMessage[]>;
@@ -173,7 +176,7 @@ export async function createPiBridgeServer(options: PiBridgeServerOptions): Prom
       }
 
       const url = new URL(request.url ?? "/", "http://runtime.local");
-      observeBusy = request.method === "POST" && ["/turns", "/send", "/steer", "/interrupt", "/stop"].includes(url.pathname);
+      observeBusy = request.method === "POST" && ["/turns", "/send", "/steer", "/steer-turn", "/interrupt", "/stop"].includes(url.pathname);
       if (request.method === "GET" && url.pathname === "/status") {
         json(response, 200, { sessionId: options.sessionId, status: options.getStatus() });
         return;
@@ -194,6 +197,7 @@ export async function createPiBridgeServer(options: PiBridgeServerOptions): Prom
           interactiveAttach: false,
           openDiagnostic: Boolean(options.openDiagnostic),
           liveSkillVerification: false,
+          exactTurnSteering: Boolean(options.steerTurn) && options.getStatus() !== "offline",
         };
         json(response, 200, { capabilities });
         return;
@@ -328,6 +332,29 @@ export async function createPiBridgeServer(options: PiBridgeServerOptions): Prom
         })}\n\n`);
         request.on("close", () => streams.delete(response));
         return;
+      }
+
+      if (request.method === "POST" && url.pathname === "/steer-turn") {
+        if (!options.steerTurn) {
+          json(response, 405, { error: "Exact-turn steering unavailable", steeringOutcome: "not_delivered" }); return;
+        }
+        const body = await readJson(request) as Record<string, unknown>;
+        if (!body || typeof body !== "object" || Array.isArray(body)
+          || Object.keys(body).some(key => !["expectedTurnId", "input"].includes(key))
+          || typeof body.expectedTurnId !== "string" || !body.expectedTurnId.trim()
+          || body.expectedTurnId.includes("\0") || Buffer.byteLength(body.expectedTurnId) > 256) {
+          json(response, 400, { error: "Expected turn is required", steeringOutcome: "not_delivered" }); return;
+        }
+        const content = runtimeInput(body.input, undefined);
+        if (stopRequested || options.getStatus() !== "working" || !activeTurn
+          || activeTurn !== dispatchingTurn || activeTurn.status !== "running" || activeTurn.id !== body.expectedTurnId) {
+          throw new PiSteeringRejectedError("Expected Pi turn is no longer active");
+        }
+        eventLog?.record("steer_requested");
+        try { await options.steerTurn(body.expectedTurnId, content.input); }
+        catch (error) { eventLog?.record("steer_failed"); throw error; }
+        eventLog?.record("steer_acknowledged");
+        json(response, 202, { status: "steering" }); return;
       }
 
       if (request.method === "POST" && url.pathname === "/steer") {
@@ -486,6 +513,9 @@ export async function createPiBridgeServer(options: PiBridgeServerOptions): Prom
 
       json(response, 404, { error: "Not found" });
     } catch (error) {
+      if (error instanceof PiSteeringRejectedError) {
+        json(response, 409, { error: error.message, steeringOutcome: "not_delivered" }); return;
+      }
       if (observeBusy && error instanceof SessionBusyError) eventLog?.record("request_rejected_busy");
       const status = error instanceof SessionBusyError ? 409 : error instanceof RuntimeInputError ? error.status : 500;
       json(response, status, { error: error instanceof Error ? error.message : String(error) });

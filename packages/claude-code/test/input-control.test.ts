@@ -33,6 +33,16 @@ async function inProcess(t: TestContext, models = MODELS) {
 const terminal = (runtime: ClaudeCodeAgentRuntime, id: string, turn: string) =>
   until(() => runtime.turn(id, turn), value => !!value && value.status !== "running") as Promise<AgentTurn>;
 
+test("exact steering stays unverified on native producers without prompt-ID hook callbacks", async t => {
+  const { runtime, session, files } = await inProcess(t);
+  await runtime.startTurn(session.id, "held", "hold");
+  assert.equal((await runtime.sessionCapabilities(session.id)).exactTurnSteering, false);
+  await assert.rejects(runtime.steerTurn(session.id, "held", "must not stream"), error => {
+    assert.equal((error as { steeringOutcome: string }).steeringOutcome, "not_delivered"); return true;
+  });
+  await assert.rejects(readFile(files.steers), { code: "ENOENT" });
+});
+
 test("images: sent as SDK image blocks with a text block, projected as placeholders, capability follows the model", async t => {
   const { runtime, session, files } = await inProcess(t);
   assert.deepEqual(await runtime.inputCapabilities(session.id), { version: 1, images: true });

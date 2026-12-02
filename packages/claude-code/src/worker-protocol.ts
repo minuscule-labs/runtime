@@ -82,7 +82,8 @@ export function workerCapabilities(value: unknown): RuntimeSessionCapabilities |
     .every(key => typeof data[key] === "boolean")) throw new ClaudeCodeWorkerError("invalid_response");
   return { version: 1, safeActivityEvents: data.safeActivityEvents as boolean, interrupt: data.interrupt as boolean,
     reconnectExisting: data.reconnectExisting as boolean, interactiveAttach: data.interactiveAttach as boolean,
-    openDiagnostic: data.openDiagnostic as boolean, liveSkillVerification: data.liveSkillVerification as boolean };
+    openDiagnostic: data.openDiagnostic as boolean, liveSkillVerification: data.liveSkillVerification as boolean,
+    exactTurnSteering: data.exactTurnSteering === true };
 }
 export function workerEvent(value: unknown, sessionId: string): AgentEvent {
   const data = object(value);
