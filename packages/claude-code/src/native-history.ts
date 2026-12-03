@@ -239,10 +239,11 @@ async function parse(bytes: Buffer, options: ClaudeCodeHistoryOptions): Promise<
     for (const flag of ["isMeta", "isVisibleInTranscriptOnly"]) {
       if (row[flag] !== undefined && typeof row[flag] !== "boolean") reject("invalid_history");
     }
-    if (row.sessionId !== options.nativeSessionId || (row.cwd !== undefined && row.cwd !== options.canonicalCwd)) reject("invalid_history");
+    if (row.sessionId !== options.nativeSessionId) reject("invalid_history");
     if (row.version !== undefined && !claudeCodeVersionSupported(row.version)) reject("unsupported_format");
     const hookSummary = row.type === "system" && row.subtype === "stop_hook_summary";
     if (!CHAIN.has(row.type as string) && !hookSummary) {
+      if (row.cwd !== undefined && row.cwd !== options.canonicalCwd) reject("invalid_history");
       if (row.uuid !== undefined || row.parentUuid !== undefined) reject("unsupported_format");
       // A future bookkeeping row type is tolerated only while it is plainly not conversation: no chain identity (checked above),
       // no message and no role/content. Known types keep their exact handling below; unknown chain types are never tolerated.
@@ -279,7 +280,10 @@ async function parse(bytes: Buffer, options: ClaudeCodeHistoryOptions): Promise<
       continue;
     }
     if (!claudeCodeVersionSupported(row.version) || row.isCompactSummary === true) reject("unsupported_format");
-    if (row.cwd !== options.canonicalCwd || (row.isSidechain !== false && !(hookSummary && row.isSidechain === undefined)) || row.teamName !== undefined
+    // The first chain row binds this transcript to the launch workspace. Later
+    // cwd values describe mutable native state, never a new history lookup root.
+    if (typeof row.cwd !== "string" || !absolute(row.cwd) || (!seen.size && row.cwd !== options.canonicalCwd)
+      || (row.isSidechain !== false && !(hookSummary && row.isSidechain === undefined)) || row.teamName !== undefined
       || typeof row.uuid !== "string" || !UUID.test(row.uuid) || seen.has(row.uuid)
       || row.parentUuid !== parent || typeof row.timestamp !== "string" || !Number.isFinite(Date.parse(row.timestamp))) reject("invalid_history");
     seen.add(row.uuid as string); order.set(row.uuid as string, order.size);
@@ -339,7 +343,7 @@ async function parse(bytes: Buffer, options: ClaudeCodeHistoryOptions): Promise<
         terminal = row.uuid as string; terminalResponse = undefined;
       }
       if (row.attachment.type === "environment" && (!object(row.attachment.snapshot)
-        || row.attachment.snapshot.workingDirectory !== options.canonicalCwd)) reject("invalid_history");
+        || row.attachment.snapshot.workingDirectory !== row.cwd)) reject("invalid_history");
       continue;
     }
     if (!object(row.message) || row.message.role !== row.type) reject("invalid_history");

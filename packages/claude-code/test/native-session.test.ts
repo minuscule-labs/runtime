@@ -304,6 +304,31 @@ test("definite queued cancellation and native interruption carry distinct settle
   assert.equal(handle.evidence("active"), "native");
 });
 
+test("native working directory changes allow follow-up turns without changing the launch binding", async t => {
+  const f = await fixture(t);
+  const handle = await f.fake({ MINU_CLAUDE_FIXTURE_MODE: "changed-workspace-init" });
+  for (const id of ["first", "follow-up", "third"]) {
+    await handle.startMappedTurn(id, id, randomUUID());
+    assert.equal((await terminal(handle, id))?.status, "completed");
+    assert.equal(handle.evidence(id), "native");
+  }
+  assert.equal(handle.session.cwd, f.cwd);
+  assert.equal(await handle.runtime.status(handle.session.id), "idle");
+});
+
+for (const kind of ["permissions", "version", "relative"]) {
+  test(`working directory changes still reject invalid follow-up ${kind} metadata`, async t => {
+    const f = await fixture(t);
+    const handle = await f.fake({ MINU_CLAUDE_FIXTURE_MODE: `changed-workspace-${kind}` });
+    await handle.startMappedTurn("first", "first", randomUUID());
+    assert.equal((await terminal(handle, "first"))?.status, "completed");
+    await handle.startMappedTurn("follow-up", "follow-up", randomUUID());
+    assert.equal((await terminal(handle, "follow-up"))?.status, "failed");
+    assert.equal(handle.evidence("follow-up"), "uncertain");
+    assert.equal(await handle.runtime.status(handle.session.id), "offline");
+  });
+}
+
 test("busy stop and inconsistent native workspace metadata do not fabricate native settlement", async t => {
   const f = await fixture(t); const handle = await f.fake();
   await handle.startMappedTurn("busy", "hold", randomUUID());
