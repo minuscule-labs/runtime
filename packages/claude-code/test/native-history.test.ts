@@ -70,6 +70,30 @@ test("native hook guidance preserves the completed chain only with exact recorde
   } finally { await f.cleanup(); }
 });
 
+test("working directory changes preserve history and completed-input validation under the original project root", async () => {
+  const f = await fixture();
+  try {
+    const user = f.row();
+    const answer = f.row("assistant", "answer", user.uuid); answer.cwd = f.root;
+    const followup = f.row("user", "follow-up", answer.uuid); followup.cwd = f.root;
+    const environment = f.row("attachment", "", followup.uuid); environment.cwd = f.root;
+    environment.attachment = { type: "environment", snapshot: { workingDirectory: f.root } };
+    const final = f.row("assistant", "done", environment.uuid); final.cwd = f.root;
+    final.message.stop_reason = "end_turn";
+    await f.save([user, answer, followup, environment, final,
+      { type: "last-prompt", sessionId: f.id, leafUuid: final.uuid }]);
+    const result = await inspectClaudeCodeHistory({ ...f.options, completedInput: {
+      nativeMessageId: followup.uuid, fingerprint: createHash("sha256").update("follow-up").digest("hex"),
+    } });
+    assert.equal(result.state, "present");
+    if (result.state === "present") assert.deepEqual(result.messages.map(m => m.content), ["hello", "answer", "follow-up", "done"]);
+    for (const cwd of [undefined, "relative", "/bad\0path", "/tmp/../bad"]) {
+      await f.save([user, { ...answer, cwd }]);
+      await assert.rejects(inspectClaudeCodeHistory(f.options), rejected("invalid_history"));
+    }
+  } finally { await f.cleanup(); }
+});
+
 test("exact history is normalized, bounded evidence is returned and bytes are never modified", async () => {
   const f = await fixture();
   try {

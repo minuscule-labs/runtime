@@ -746,6 +746,7 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
   }
 
   private async consume(state: SessionState): Promise<void> {
+    let initialized = false;
     try {
       for await (const message of state.query!) {
         if (state.status === "offline") break;
@@ -753,13 +754,18 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
           throw new Error("Claude Code session identity mismatch");
         }
         if (state.persistent && message.type === "system" && message.subtype === "init"
-          && (message.cwd !== state.session.cwd || !claudeCodeVersionSupported(message.claude_code_version) || message.permissionMode !== state.policy.permissionMode)) {
+          && ((!initialized && message.cwd !== state.session.cwd)
+            || typeof message.cwd !== "string" || message.cwd.includes("\0") || !isAbsolute(message.cwd) || resolve(message.cwd) !== message.cwd
+            || !claudeCodeVersionSupported(message.claude_code_version) || message.permissionMode !== state.policy.permissionMode)) {
           throw new Error("Persistent Claude Code launch metadata mismatch");
         }
         if (message.type === "system" && message.subtype === "init") {
           // Fail closed if the engine ran a different model than the one requested.
           if (state.expectedModels && !state.expectedModels.includes(String(message.model))) throw new Error("Claude Code model mismatch");
           if (typeof message.model === "string") state.observed.model = message.model;
+          // Claude emits init for every turn. Bash can change its working directory;
+          // only the first init establishes the immutable launch workspace binding.
+          initialized = true;
         }
         this.observe(state, message);
       }

@@ -10,6 +10,7 @@ if (process.env.MINU_CLAUDE_FIXTURE_PID && !probe) writeFileSync(process.env.MIN
 else if (probe && process.env.MINU_CLAUDE_FIXTURE_PROBE) appendFileSync(process.env.MINU_CLAUDE_FIXTURE_PROBE, `${process.pid}\n`);
 if (process.env.MINU_CLAUDE_FIXTURE_PROJECT_DIR) writeFileSync(process.env.MINU_CLAUDE_FIXTURE_PROJECT_DIR, process.env.CLAUDE_CODE_PROJECT_DIR_NAME ?? "<default>");
 let current: any;
+let turnCount = 0;
 let pendingPermission: any;
 if (process.env.MINU_CLAUDE_FIXTURE_ARGV) appendFileSync(process.env.MINU_CLAUDE_FIXTURE_ARGV, JSON.stringify({ probe, argv: process.argv.slice(2),
   env: { CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR } }) + "\n", { mode: 0o600 });
@@ -77,12 +78,16 @@ lines.on("line", (line) => {
     return;
   }
   current = message;
+  turnCount++;
   const blocks = Array.isArray(message.message.content) ? message.message.content : [];
   const input = typeof message.message.content === "string" ? message.message.content : (blocks.find((block: any) => block.type === "text")?.text ?? "");
   if (process.env.MINU_CLAUDE_FIXTURE_IMAGES) writeFileSync(process.env.MINU_CLAUDE_FIXTURE_IMAGES, JSON.stringify(blocks.filter((block: any) => block.type === "image")));
   if (process.env.MINU_CLAUDE_FIXTURE_INPUT) writeFileSync(process.env.MINU_CLAUDE_FIXTURE_INPUT, input);
-  output({ ...base(), type: "system", subtype: "init", permissionMode: flag("--permission-mode") ?? "default",
-    cwd: mode === "wrong-workspace-init" ? "/" : process.cwd(), model: initModel(), claude_code_version: process.env.MINU_CLAUDE_FIXTURE_VERSION ?? "2.1.321" });
+  const moved = mode?.startsWith("changed-workspace-") && turnCount > 1;
+  output({ ...base(), type: "system", subtype: "init",
+    permissionMode: moved && mode === "changed-workspace-permissions" ? "bypassPermissions" : flag("--permission-mode") ?? "default",
+    cwd: moved && mode === "changed-workspace-relative" ? "relative" : mode === "wrong-workspace-init" || moved ? "/" : process.cwd(),
+    model: initModel(), claude_code_version: moved && mode === "changed-workspace-version" ? "3.0.0" : process.env.MINU_CLAUDE_FIXTURE_VERSION ?? "2.1.321" });
   if (input === "hold") return;
   if (input === "wait-steer") { current.waitSteer = true; return; }
   if (input === "crash") process.exit(3);
