@@ -168,6 +168,30 @@ test("managed lifecycle survives actual controller restart, exact history resume
   await f.runtime.suspend(resumed.id, "owner-a");
 });
 
+test("managed MCP history suspends and cold resumes across different live and persisted tool text", { timeout: 15_000, skip: process.platform !== "darwin" }, async t => {
+  const f = await fixture(t, "lifecycle-tool-history");
+  const session = await f.create();
+  await f.runtime.send(session.id, "Read the document");
+  assert.equal((await f.runtime.messages(session.id)).find(message => message.toolName === "lookup")?.content, "Document retrieved.");
+  await f.runtime.suspend(session.id, session.ownerId);
+  const initial = (await f.store.read(session.id, session.ownerId))!;
+  assert.ok(initial.version === 5 && initial.worker.state === "retired" && initial.history?.verified);
+  assert.equal((await f.runtime.listManagedSessions(session.ownerId))[0].state, "suspended");
+  const adopter = new CodexAgentRuntime(f.options);
+  const resumed = await f.remember(await adopter.resume(session.id, session.ownerId), adopter);
+  assert.equal(resumed.id, session.id);
+  assert.match((await adopter.messages(session.id)).find(message => message.toolName === "lookup")!.content, /truncated/);
+  await adopter.send(session.id, "Continue");
+  await adopter.suspend(session.id, session.ownerId);
+  const current = (await f.store.read(session.id, session.ownerId))!;
+  assert.ok(current.version === 5 && current.worker.state === "retired" && current.history?.verified);
+  assert.deepEqual(current.native, initial.native);
+  assert.notEqual(current.generation, initial.generation);
+  assert.equal((await f.calls()).filter(call => call.method === "thread/start").length, 1);
+  assert.equal((await f.calls()).filter(call => call.method === "thread/resume").length, 1);
+  assert.equal((await f.calls()).filter(call => call.method === "turn/start").length, 2);
+});
+
 test("never-used public managed suspension stays lazy across cold resume", { timeout: 15_000, skip: process.platform !== "darwin" }, async t => {
   const f = await fixture(t, "lifecycle"); const session = await f.create();
   await Promise.all([f.runtime.suspend(session.id, session.ownerId), f.runtime.suspend(session.id, session.ownerId)]);

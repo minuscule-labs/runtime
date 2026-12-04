@@ -26,6 +26,14 @@ log({ pid: process.pid, args: process.argv.slice(4) });
 if (scenario === "ignore-term" || scenario === "hang-ignore-term") process.on("SIGTERM", () => { log({ signal: "SIGTERM" }); });
 
 function complete(status = "completed", commentaryOnly = false, answer = `Answer ${count}: café 🐈`): void {
+  const liveTools: Array<Record<string, unknown>> = [
+    { id: `${nativeId}-tool`, type: "commandExecution", exitCode: 0, aggregatedOutput: "tool output" },
+    ...scenario === "tool-history" ? [{ id: `${nativeId}-mcp`, type: "mcpToolCall", tool: "lookup",
+      result: { content: [{ type: "text", text: "Document retrieved." }], structuredContent: { document: "private fixture" } } }] : [],
+  ];
+  const persistedTools = liveTools.map(item => item.type === "mcpToolCall"
+    ? { ...item, result: { content: [{ type: "text", text: '{"content":[{"type":"text","text":"Document retrieved."}],"structuredContent":{"document":"prefix…100 chars truncated…suffix"}}' }] } }
+    : item);
   const items = [
     { type: "agentMessage", id: `${nativeId}-commentary`, phase: "commentary", text: "Working privately" },
     ...commentaryOnly ? [] : [{ type: "agentMessage", id: `${nativeId}-answer`, phase: "final_answer", text: answer }],
@@ -33,13 +41,15 @@ function complete(status = "completed", commentaryOnly = false, answer = `Answer
   {
     savedTurns.push({ id: nativeId, status, itemsView: "full", items: [
       { id: `${nativeId}-user`, type: "userMessage", content: pendingInput },
-      { id: `${nativeId}-tool`, type: "commandExecution", exitCode: 0, aggregatedOutput: "tool output" }, ...items,
+      ...persistedTools, ...items,
     ] });
     if (persistent) writeFileSync(historyPath, JSON.stringify(savedTurns));
   }
   const params = { threadId: "native-thread", turnId: nativeId };
-  notification("item/started", { ...params, item: { id: `${nativeId}-tool`, type: "commandExecution" } });
-  notification("item/completed", { ...params, item: { id: `${nativeId}-tool`, type: "commandExecution", exitCode: 0, aggregatedOutput: "tool output" } });
+  for (const item of liveTools) {
+    notification("item/started", { ...params, item: { id: item.id, type: item.type } });
+    notification("item/completed", { ...params, item });
+  }
   for (const item of items) notification("item/completed", { ...params, item });
   notification("item/agentMessage/delta", { ...params, delta: "Answer delta" });
   // Some native terminal payloads omit items already delivered by item/completed.
@@ -91,7 +101,22 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     } });
   } else if (method === "thread/turns/list") {
     if (persistent || newThread) {
-      result({ data: savedTurns, nextCursor: null }); return;
+      const data = structuredClone(savedTurns);
+      const mutationPath = join(process.cwd(), "checkpoint-mutation");
+      if (scenario === "tool-history" && existsSync(mutationPath)) {
+        const mutation = readFileSync(mutationPath, "utf8");
+        const items = data[0].items as Array<Record<string, unknown>>;
+        const mcp = items.find(item => item.type === "mcpToolCall")!;
+        if (mutation === "tool-id") mcp.id = "different-tool";
+        if (mutation === "tool-kind") mcp.type = "dynamicToolCall";
+        if (mutation === "tool-name") mcp.tool = "other";
+        if (mutation === "missing-tool") items.splice(items.indexOf(mcp), 1);
+        if (mutation === "tool-order") [items[1], items[2]] = [items[2]!, items[1]!];
+        if (mutation === "user-text") items[0].content = [{ type: "text", text: "different input" }];
+        if (mutation === "assistant-text") items.find(item => item.type === "agentMessage")!.text = "different answer";
+        if (mutation === "tool-output") mcp.result = { content: [{ type: "text", text: "different persisted output" }] };
+      }
+      result({ data, nextCursor: null }); return;
     }
     const page = params.cursor ? Number(String(params.cursor).replace("page-", "")) : 0;
     const items: Record<string, unknown>[] = page === 0 ? [

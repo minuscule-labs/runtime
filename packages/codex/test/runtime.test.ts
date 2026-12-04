@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -48,6 +48,37 @@ async function settled(runtime: CodexAgentRuntime, sessionId: string, turnId: st
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
   throw new Error("Turn did not settle within test deadline");
+}
+
+test("native checkpoint accepts persisted MCP envelopes across resume and hashes their exact content", async t => {
+  const f = await fixture(t, "lifecycle-tool-history");
+  const session = await f.start();
+  await f.runtime.send(session.id, "Read the document");
+  const live = await f.runtime.messages(session.id);
+  assert.equal(live.find(message => message.toolName === "lookup")?.content, "Document retrieved.");
+  const first = await f.runtime.nativeHistoryCheckpoint(session.id);
+  assert.equal(first.kind, "history");
+  await f.runtime.stop(session.id);
+  const resumed = await f.resume();
+  assert.match((await f.runtime.messages(resumed.id)).find(message => message.toolName === "lookup")!.content, /truncated/);
+  await f.runtime.send(resumed.id, "Continue");
+  const second = await f.runtime.nativeHistoryCheckpoint(resumed.id);
+  assert.equal(second.kind, "history");
+  if (first.kind !== "history" || second.kind !== "history") throw new Error("Missing history checkpoint");
+  assert.equal(second.turns, 2);
+  await writeFile(join(f.directory, "checkpoint-mutation"), "tool-output");
+  const changed = await f.runtime.nativeHistoryCheckpoint(resumed.id);
+  assert.notDeepEqual(changed, second, "Native output changes must alter the sealed digest");
+});
+
+for (const mutation of ["tool-id", "tool-kind", "tool-name", "missing-tool", "tool-order", "user-text", "assistant-text"]) {
+  test(`native checkpoint rejects changed observed ${mutation}`, async t => {
+    const f = await fixture(t, "lifecycle-tool-history");
+    const session = await f.start();
+    await f.runtime.send(session.id, "Read the document");
+    await writeFile(join(f.directory, "checkpoint-mutation"), mutation);
+    await assert.rejects(f.runtime.nativeHistoryCheckpoint(session.id), /missing observed messages/);
+  });
 }
 
 test("launches an owned Codex session with exact persona/model/reasoning and execution policy", async (t) => {
