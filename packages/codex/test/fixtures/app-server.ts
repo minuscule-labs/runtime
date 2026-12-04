@@ -147,6 +147,12 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         { id: "no-output-tool", type: "commandExecution", aggregatedOutput: null },
         { id: "mcp-output", type: "mcpToolCall", tool: "lookup", result: { content: [{ type: "text", text: "MCP text" }, { type: "image", data: "private pixels" }] } });
     }
+    if (page === 1 && scenario === "resume-history-input-text") {
+      items.push({ id: "host-tool-output", type: "dynamicToolCall", tool: "delegate_task", contentItems: [
+        { type: "inputText", text: "host result" }, { type: "text", text: "second part" },
+        { type: "inputImage", imageUrl: "data:image/png;base64,private-pixels" },
+      ] });
+    }
     if (scenario === "resume-history-items") {
       for (let i = 0; i < 10001; i++) items.push({ id: `item-${i}`, type: "reasoning" });
     }

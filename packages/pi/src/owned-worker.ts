@@ -300,6 +300,15 @@ async function main(): Promise<void> {
 
   const state = (await rpc.request("get_state")) as Record<string, unknown>;
   if (typeof state.sessionId !== "string") throw new Error("Pi RPC did not return a session id");
+  if (modelProvider && modelId) {
+    const selected = state.model as { provider?: unknown; id?: unknown } | undefined;
+    if (selected?.provider !== modelProvider || selected?.id !== modelId) {
+      throw new Error("Pi did not apply the requested model");
+    }
+  }
+  if (reasoningLevel && state.thinkingLevel !== reasoningLevel) {
+    throw new Error("Pi did not apply the requested reasoning level");
+  }
   sessionId = state.sessionId;
   const initialQueue = nativeQueueState(state, sessionId);
   if (initialQueue && (initialQueue.working || initialQueue.pending !== 0)) {

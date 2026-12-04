@@ -982,6 +982,7 @@ const args = process.argv.slice(2);
 const promptFlag = args.indexOf("--append-system-prompt");
 const prompt = promptFlag >= 0 ? readFileSync(args[promptFlag + 1], "utf8") : undefined;
 const requests = [];
+let thinkingLevel = "medium";
 const save = () => writeFileSync(process.env.PI_ARGS_FILE, JSON.stringify({
   args, prompt, requests, credentialPresent: process.env.PI_TEST_API_CREDENTIAL === "fixture-only-api-key",
 }));
@@ -1003,8 +1004,9 @@ process.stdin.on("data", (chunk) => {
     if (request.type === "get_available_models") respond({ models: [{ provider: "openai", id: "gpt-test", reasoning: true }] });
     else if (request.type === "get_commands") respond(process.env.PI_TEST_MALFORMED_COMMANDS === "entry" ? { commands: [{ name: "skill:reviewer", source: "skill" }] } : process.env.PI_TEST_MALFORMED_COMMANDS ? {} : { commands: [{ name: "skill:reviewer", description: "Review changes", source: "skill", sourceInfo: { path: "/skills/reviewer/SKILL.md", source: "auto", scope: "user" } }] });
     else if (request.type === "get_available_thinking_levels") respond({ levels: ["off", "medium", "high"] });
-    else if (request.type === "set_model" || request.type === "set_thinking_level") respond(undefined);
-    else if (request.type === "get_state") respond({ model: { provider: "openai", id: "gpt-test", input: ["text", "image"] }, thinkingLevel: "medium", sessionId: "fake-owned-session", isStreaming: false });
+    else if (request.type === "set_thinking_level") { thinkingLevel = request.level; respond(undefined); }
+    else if (request.type === "set_model") respond(undefined);
+    else if (request.type === "get_state") respond({ model: { provider: "openai", id: "gpt-test", input: ["text", "image"] }, thinkingLevel, sessionId: "fake-owned-session", isStreaming: false });
     else if (request.type === "get_messages") respond({ messages });
     else if (request.type === "prompt") {
       messages.push({ role: "user", content: request.message, timestamp: Date.now() });

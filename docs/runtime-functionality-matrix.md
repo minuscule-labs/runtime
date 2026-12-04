@@ -133,6 +133,12 @@ clearly and safely rather than hang, auto-approve or fabricate answers (R30).
 
 ## Implementation progress — separate from requirements
 
+**Historical implementation record below.** Its branch snapshots, temporary-file
+locators and approvals describe their original scope; they are not current release
+or installed-worker evidence. Use the [harness verification guide](harness-verification.md),
+[December 2026 review](reviews/2026-12-03-harnesses.md) and generated CI parity reports
+for current verification boundaries. All requirements above remain required.
+
 Snapshot: `feat/codex-adapter` working tree based on `86f8110`. The integrated
 **Darwin managed suspend/resume, R16 destroy MVP and R24–R28 launch/input
 capabilities are independently approved**, including the finding-driven corrections. Earlier execution, ownership,

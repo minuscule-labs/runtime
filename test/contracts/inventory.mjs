@@ -7,8 +7,8 @@ export function validateInventory(inventory) {
   const unique = values => new Set(values).size === values.length;
   const nonempty = value => typeof value === "string" && value.trim().length > 0;
   if (inventory?.version !== 1 || !Array.isArray(inventory.adapters)
-    || inventory.adapters.length !== 3 || !unique(inventory.adapters)
-    || !["pi", "codex", "claude-code"].every(adapter => inventory.adapters.includes(adapter))) fail("expected all three adapters");
+    || !unique(inventory.adapters) || inventory.adapters.some(adapter => typeof adapter !== "string" || !/^[a-z][a-z0-9-]+$/.test(adapter))
+    || !["pi", "codex", "claude-code"].every(adapter => inventory.adapters.includes(adapter))) fail("expected all three baseline adapters and valid additional adapters");
   if (!nonempty(inventory.requirementsDocument)) fail("missing requirements document");
   if (!Array.isArray(inventory.contracts) || !inventory.contracts.length || !Array.isArray(inventory.gaps)) fail("expected contracts and explicit gaps");
   const entries = [...inventory.contracts, ...inventory.gaps];
@@ -21,6 +21,7 @@ export function validateInventory(inventory) {
       || entry.adapters.some(adapter => !inventory.adapters.includes(adapter))) fail(`${entry.id}: invalid adapters`);
   }
   for (const contract of inventory.contracts) {
+    if (inventory.adapters.some(adapter => !contract.adapters.includes(adapter))) fail(`${contract.id}: shared contract must cover every registered adapter`);
     if (!nonempty(contract.title) || !["owned", "managed", "attached"].includes(contract.mode)
       || !/^test\/[a-zA-Z0-9/_.-]+\.test\.mjs$/.test(contract.testFile ?? "") || contract.testFile.includes("..")) fail(`${contract.id}: invalid scenario scope`);
   }

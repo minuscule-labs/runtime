@@ -29,6 +29,7 @@ readline.createInterface = ((...args: Parameters<typeof create>) => {
   lines.prependListener("line", line => {
     const m = JSON.parse(line);
     if (m.type !== "user") return;
+    if (process.env.MINU_CLAUDE_FIXTURE_USER_LOG) appendFileSync(process.env.MINU_CLAUDE_FIXTURE_USER_LOG, JSON.stringify({ type: "user", id: m.uuid }) + "\n");
     if (m.priority === "next" && path) {
       // Steering, as the real engine records it (observed): enqueue + remove, then a queued_command attachment mid-turn.
       const prompt = typeof m.message.content === "string" ? m.message.content : "";

@@ -1,0 +1,18 @@
+# Harness history and verification review — 2026-12-03
+
+Scope: Pi, Codex and Claude Code owned/managed Runtime boundaries, prompted by a Codex worker that remained fenced after idle suspension. Source baseline: Runtime `69557a86fd015cda71d6bf65a6db4b01f25751ba`. This review is not a claim that R01–R44 or all native platforms are complete.
+
+| Harness | Finding and disposition | Evidence boundary |
+| --- | --- | --- |
+| Codex | Live MCP text can differ from wrapped/clipped native persisted content. The prior strict comparison rejected valid history after sealing admission. Fixed in [PR 41](https://github.com/minuscule-labs/runtime/pull/41): compare stable MCP tool identity, retain exact other text and full finalized persisted digest checks. | Failing-before checkpoint regression; controlled managed cold resume; actual Codex 0.167.0 serial and controlled reverse-order synthetic MCP calls on macOS, clean suspensions and same-thread resume. This is source-native evidence, not uploaded-artifact acceptance. |
+| Codex | Native dynamic host-tool results contain `inputText`, which the public projection dropped. This review accepts both native text tags while continuing to omit image payloads. | Regression failed before the projection change; direct and resumed-history regression passed afterward. |
+| Pi | Owned startup accepted successful model/reasoning setters even when `get_state` reported a different or missing selection. This review requires exact readback before registration/readiness, while omitted selections retain native defaults. | Five rejecting native-peer cases failed before the change; exact selection/defaults plus rejection/owned-process cleanup pass after it. This does not assert that a current genuine Pi engine ignores setters. |
+| Claude Code | No equivalent live-MCP-text checkpoint equality found. Managed history checks the engine-finalized chain and committed input/final leaf after owned exit. Existing cwd/history and uncertainty protections remain necessary. | Source review and new shared settled-tool-history/live-reconnect cases. No new genuine Claude provider acceptance is claimed by this review. |
+
+Added shared contracts cover tool text projection, retained turn retries/conflicts, follow-up history and owner-scoped fresh-consumer reconnect to a living worker without replay. All three adapters pass the six new adapter/scenario combinations locally. This is live reconnect; stopped-worker cold resume retains separate adapter/platform coverage.
+
+The parity inventory now admits future adapter IDs only with every shared contract registered. Reports remain incomplete until their callbacks actually pass. Unknown fixture factories throw. Native host-tool implementations already exist for Codex/Claude, so that stale “missing” entry becomes **unverified shared coverage**, with a concrete follow-up. Other gaps remain in the inventory, including Codex non-Darwin cold lifecycle, integration inspection, Claude diagnostic opening and attached Pi exact steering.
+
+The [verification guide](../harness-verification.md) gives focused commands, native counterexamples, real-provider acceptance steps and future-adapter admission rules. Required CI provides combined platform evidence; source checks, native calls, artifact acceptance and installed adoption must be recorded separately. Existing historical approval notes in the requirements matrix are retained and explicitly labeled historical.
+
+Release disposition at review time: Channels 0.0.56 is an immutable unpublished draft containing the first Codex checkpoint fix; it has not passed final artifact acceptance and is not installed. Ship these additional production fixes in a new patch candidate rather than modifying that tag or replacing its assets.

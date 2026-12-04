@@ -86,7 +86,7 @@ async function open(adapter, scenario) {
     };
     replies = async () => (await jsonLines(logFile)).filter(r => r.type === "extension_ui_response");
     dispatched = async () => (await jsonLines(logFile)).filter(r => r.type === "prompt");
-  } else {
+  } else if (adapter === "codex") {
     let peer = join(codexRoot, "packages/codex/dist/test/fixtures/app-server.js");
     if (scenario === "unknown") {
       const body = await readFile(peer, "utf8");
@@ -106,6 +106,7 @@ async function open(adapter, scenario) {
     replies = async () => (await jsonLines(logFile)).filter(r => r.id === "server-request" && r.method === undefined);
     dispatched = async () => (await jsonLines(logFile)).filter(r => r.method === "turn/start");
   }
+  if (!runtime) throw new Error(`No fixture for registered adapter: ${adapter}`);
   const session = await runtime.start({ cwd: directory });
   const nativePid = await pid();
   assert.ok(Number.isSafeInteger(nativePid) && nativePid > 0 && alive(nativePid));
@@ -140,6 +141,26 @@ async function open(adapter, scenario) {
 }
 
 for (const adapter of ["claude-code", "pi", "codex"]) {
+  contractTest(adapter, "settled-tool-history", { timeout: 30_000 }, async () => {
+    const f = await open(adapter, "healthy");
+    try {
+      await f.runtime.startTurn(f.id, "history-first", f.input);
+      await until(async () => (await f.runtime.turn(f.id, "history-first"))?.status === "completed");
+      const history = await f.runtime.messages(f.id);
+      assert.ok(history.some(message => message.role === "tool" && message.content.trim()), "tool text must survive projection");
+      assert.doesNotMatch(JSON.stringify(history), /private-pixels/);
+      const before = await f.dispatched();
+      assert.equal((await f.runtime.startTurn(f.id, "history-first", f.input)).status, "completed");
+      await assert.rejects(f.runtime.startTurn(f.id, "history-first", "conflicting input"));
+      assert.deepEqual(await f.dispatched(), before, "neither retry nor conflict may dispatch another native turn");
+      await bounded(f.runtime.send(f.id, "follow-up"));
+      const after = await f.runtime.messages(f.id);
+      assert.deepEqual(after.slice(0, history.length), history, "a follow-up must retain prior history");
+      assert.ok(after.length > history.length);
+      assert.equal(await f.runtime.status(f.id), "idle");
+    } finally { await f.close(); }
+  });
+
   for (const scenario of ["question", "unknown"]) {
     contractTest(adapter, scenario === "question" ? "interactive-question-refusal" : "unknown-interaction-refusal", { timeout: 30_000 }, async () => {
       const f = await open(adapter, scenario);
@@ -193,19 +214,22 @@ for (const adapter of ["claude-code", "pi", "codex"]) {
 // Shared forced-recovery contract over managed sessions. Native protocol details stay in this factory.
 const OWNER = "headless-owner";
 const groupAbsent = group => { try { process.kill(-group, 0); return false; } catch (error) { return error.code === "ESRCH"; } };
-async function openManaged(adapter) {
+async function openManaged(adapter, scenario = "held") {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "runtime-headless-managed-")));
   const logFile = join(directory, "native-input.jsonl");
-  let runtime, nativePid, workerGroup, busy;
+  let runtime, options, nativePid, workerGroup, busy, dispatched;
   const cwd = join(directory, "workspace"); await mkdir(cwd);
   if (adapter === "claude-code") {
     const native = join(directory, "config"), storeRoot = join(directory, "managed"); await mkdir(native, { mode: 0o700 });
     // Owner-per-call managed API on the runtime itself, constructed like Channels will: no owner, just a root and policy.
-    runtime = new ClaudeCodeAgentRuntime({ managedRoot: storeRoot, nativeConfigRoot: native, managedTimeoutMs: 8_000, permissions: "full",
+    options = { managedRoot: storeRoot, nativeConfigRoot: native, managedTimeoutMs: 8_000, permissions: "full",
       workerExecutable: join(root, "packages/claude-code/dist/test/fixtures/worker-entry.js"),
       executable: join(root, "packages/claude-code/dist/test/fixtures/persistent-native.js"),
       startupTimeoutMs: 4_000, shutdownTimeoutMs: 1_000, controlTimeoutMs: 1_000,
-      env: { PATH: process.env.PATH, HOME: directory, TMPDIR: directory, CLAUDE_CONFIG_DIR: native, MINU_CLAUDE_FIXTURE_PID: join(directory, "pid") } });
+      env: { PATH: process.env.PATH, HOME: directory, TMPDIR: directory, CLAUDE_CONFIG_DIR: native, MINU_CLAUDE_FIXTURE_PID: join(directory, "pid"),
+        MINU_CLAUDE_FIXTURE_USER_LOG: logFile } };
+    runtime = new ClaudeCodeAgentRuntime(options);
+    dispatched = () => jsonLines(logFile);
     const store = new ClaudeCodeManagedStore(storeRoot);
     nativePid = async () => Number(await readFile(join(directory, "pid"), "utf8"));
     workerGroup = async id => (await store.read(id, OWNER)).worker.registration.processGroupId;
@@ -214,21 +238,28 @@ async function openManaged(adapter) {
     const command = join(directory, "pi.mjs");
     await copyFile(new URL("./fixtures/pi-headless.mjs", import.meta.url), command); await chmod(command, 0o700);
     process.env.PI_COMMAND = command;
-    runtime = new PiAgentRuntime({ controlRequestTimeoutMs: 3_000 });
+    options = { controlRequestTimeoutMs: 3_000 };
+    runtime = new PiAgentRuntime(options);
+    dispatched = async () => (await jsonLines(join(cwd, "native-input.jsonl"))).filter(row => row.type === "prompt");
     nativePid = async () => JSON.parse(await readFile(join(cwd, "native-meta.json"), "utf8")).pid;
     workerGroup = async id => (await readManagedSessionManifest(id, OWNER)).workerProcessGroup;
     busy = id => { void runtime.send(id, "hold").catch(() => {}); return delay(300); };
-  } else {
+  } else if (adapter === "codex") {
     const root_ = join(directory, "managed"), peer = join(codexRoot, "packages/codex/dist/test/fixtures/app-server.js");
-    runtime = new CodexAgentRuntime({ managedRoot: root_, command: process.execPath, args: [peer, "held", logFile], requestTimeoutMs: 2_000, shutdownTimeoutMs: 100 });
+    options = { managedRoot: root_, command: process.execPath, args: [peer, scenario, logFile], requestTimeoutMs: 2_000, shutdownTimeoutMs: 100 };
+    runtime = new CodexAgentRuntime(options);
+    dispatched = async () => (await jsonLines(logFile)).filter(row => row.method === "turn/start");
     const store = new CodexManagedStore(root_);
     nativePid = async () => (await jsonLines(logFile))[0].pid;
     workerGroup = async id => (await store.read(id, OWNER)).worker.pgid;
     busy = async id => { await runtime.startTurn(id, "held-turn", "hello"); await until(async () => (await jsonLines(logFile)).some(r => r.method === "turn/start")); };
   }
+  if (!runtime) throw new Error(`No managed fixture for registered adapter: ${adapter}`);
   const session = await runtime.startManaged({ cwd: adapter === "pi" ? cwd : adapter === "codex" ? directory : cwd }, OWNER);
-  const groups = new Set();
-  return { runtime, id: session.id, directory, cwd, busy: () => busy(session.id), nativePid, async group() { const g = await workerGroup(session.id); groups.add(g); return g; },
+  const groups = new Set([await workerGroup(session.id)]);
+  return { runtime, id: session.id, directory, cwd, busy: () => busy(session.id), nativePid, dispatched,
+    newConsumer: () => new runtime.constructor(options),
+    async group() { const g = await workerGroup(session.id); groups.add(g); return g; },
     async close() {
       for (const g of groups) { try { process.kill(-g, "SIGKILL"); } catch { /* Gone. */ } }
       for (const g of groups) await until(() => groupAbsent(g));
@@ -237,6 +268,36 @@ async function openManaged(adapter) {
 }
 
 for (const adapter of ["claude-code", "pi", "codex"]) {
+  contractTest(adapter, "managed-history-reconnect", { timeout: 60_000 }, async () => {
+    const f = await openManaged(adapter, "normal");
+    try {
+      await bounded(f.runtime.send(f.id, "first input"));
+      const history = await f.runtime.messages(f.id);
+      assert.ok(history.some(message => message.role === "assistant" && message.content.trim()));
+      const native = await f.nativePid(), group = await f.group(), before = await f.dispatched();
+      assert.equal(before.length, 1);
+      const next = f.newConsumer();
+      assert.equal(await next.getManagedSession(f.id, "other-owner"), undefined);
+      await assert.rejects(next.resume(f.id, "other-owner"));
+      const resumed = await next.resume(f.id, OWNER);
+      assert.equal(resumed.id, f.id);
+      assert.deepEqual(await next.messages(f.id), history);
+      assert.equal(await f.nativePid(), native);
+      assert.equal(await f.group(), group);
+      assert.deepEqual(await f.dispatched(), before, "live reconnect must not replay input");
+      await bounded(next.send(f.id, "second input"));
+      assert.equal((await f.dispatched()).length, 2);
+      assert.deepEqual((await next.messages(f.id)).slice(0, history.length), history);
+      assert.equal(await next.status(f.id), "idle");
+      // This contract verifies live reconnect; clean cold-resume has platform-specific gates.
+      await next.forceStopManaged(f.id, OWNER);
+      await until(() => !alive(native));
+      assert.equal(groupAbsent(group), true);
+      await next.destroy(f.id, OWNER);
+      assert.equal(await next.getManagedSession(f.id, OWNER), undefined);
+    } finally { await f.close(); }
+  });
+
   contractTest(adapter, "force-stop-busy", { timeout: 60_000 }, async () => {
     const f = await openManaged(adapter);
     try {

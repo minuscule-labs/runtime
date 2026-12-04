@@ -27,6 +27,8 @@ createInterface({ input: process.stdin }).on("line", line => {
       return;
     }
     messages.push({ role: "user", content: r.message, timestamp: Date.now() },
+      { role: "toolResult", toolName: "Read", content: [{ type: "text", text: "file contents" },
+        { type: "image", data: "private-pixels" }], timestamp: Date.now() },
       { role: "assistant", content: [{ type: "text", text: "native answer" }], timestamp: Date.now() });
     output({ type: "extension_ui_request", id: "native-notice", method: "notify", message: "notice" },
       { type: "tool_execution_start", toolCallId: "read-1", toolName: "Read" },
