@@ -17,6 +17,7 @@ async function fixture(adapter) {
     const f = await steeringFixture();
     return { ...f, async steeringCalls() { return (await f.calls()).filter(call => call.type === "steer"); } };
   }
+  if (adapter !== "codex") throw new Error(`No steering fixture for registered adapter: ${adapter}`);
   const directory = await realpath(await mkdtemp(join(tmpdir(), "codex-steering-contract-")));
   const log = join(directory, "native.jsonl"), owner = "steering-contract-owner";
   const runtime = new CodexAgentRuntime({ managedRoot: join(directory, "managed"), command: process.execPath,

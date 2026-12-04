@@ -17,7 +17,7 @@ function textParts(value: unknown): string {
   if (!Array.isArray(value)) return "";
   return value.flatMap((part) => {
     const entry = record(part);
-    return entry?.type === "text" && typeof entry.text === "string" ? [entry.text] : [];
+    return (entry?.type === "text" || entry?.type === "inputText") && typeof entry.text === "string" ? [entry.text] : [];
   }).join("\n");
 }
 

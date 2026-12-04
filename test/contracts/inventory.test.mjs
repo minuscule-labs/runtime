@@ -14,7 +14,7 @@ const observations = () => inventory.contracts.flatMap(contract => contract.adap
 })));
 
 test("inventory retains all adapters, existing source references and explicit required gaps", () => {
-  assert.deepEqual(inventory.adapters, ["pi", "codex", "claude-code"]);
+  assert.ok(["pi", "codex", "claude-code"].every(adapter => inventory.adapters.includes(adapter)));
   assert.equal(inventory.contracts.reduce((count, contract) => count + contract.adapters.length, 0), observations().length);
   assert.deepEqual(inventory.contracts.find(contract => contract.id === "exact-turn-steering").adapters, inventory.adapters);
   assert.ok(inventory.gaps.some(gap => gap.id === "pi-attached-exact-steering"));
@@ -25,6 +25,23 @@ test("passing shared scenarios retain implementation gaps as separate debt", () 
   const report = coverageReport(inventory, observations());
   assert.equal(report.complete, true);
   assert.deepEqual(report.gaps, inventory.gaps);
+});
+
+test("future adapters must register and execute every shared contract", () => {
+  const next = structuredClone(inventory);
+  next.adapters.push("future-harness");
+  assert.throws(() => validateInventory(next), /every registered adapter/);
+  for (const contract of next.contracts) contract.adapters.push("future-harness");
+  validateInventory(next);
+  const incomplete = coverageReport(next, observations());
+  assert.equal(incomplete.complete, false);
+  assert.ok(incomplete.contracts.filter(row => row.adapter === "future-harness").every(row => row.outcome === "not_run"));
+  const complete = [...observations(), ...next.contracts.map(contract => ({
+    name: contractName(next, "future-harness", contract.id), outcome: "passed",
+  }))];
+  assert.equal(coverageReport(next, complete).complete, true);
+  next.adapters.push("INVALID adapter");
+  assert.throws(() => validateInventory(next), /valid additional adapters/);
 });
 
 test("missing, skipped, todo, failed or duplicate execution cannot establish full conformance", () => {

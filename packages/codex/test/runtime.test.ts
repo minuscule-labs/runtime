@@ -468,6 +468,19 @@ test("retention bounds terminal records, and stop confirms exit without deleting
   assert.equal(log.some((call) => call.method === "thread/delete"), false);
 });
 
+test("dynamic tool inputText is preserved in live projection and resumed native history", async t => {
+  const contentItems = [{ type: "inputText", text: "host result" }, { type: "text", text: "second part" },
+    { type: "inputImage", imageUrl: "data:image/png;base64,private-pixels" }];
+  assert.deepEqual(normalizeCodexItem({ type: "dynamicToolCall", tool: "delegate_task", contentItems }),
+    { role: "tool", toolName: "delegate_task", content: "host result\nsecond part" });
+  const f = await fixture(t, "resume-history-input-text");
+  const session = await f.resume();
+  const messages = await f.runtime.messages(session.id);
+  assert.deepEqual(messages.find(message => message.toolName === "delegate_task"),
+    { role: "tool", toolName: "delegate_task", content: "host result\nsecond part" });
+  assert.doesNotMatch(JSON.stringify(messages), /private-pixels/);
+});
+
 test("message projection omits reasoning, paths, pixels and interim-only final responses", () => {
   assert.equal(normalizeCodexItem({ type: "reasoning", content: ["private reasoning"] }), undefined);
   assert.deepEqual(normalizeCodexItem({ type: "userMessage", content: [{ type: "text", text: "hello" }, { type: "localImage", path: "/secret/image.png" }] }), { role: "user", content: "hello" });
