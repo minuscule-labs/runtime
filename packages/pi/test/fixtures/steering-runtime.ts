@@ -27,6 +27,11 @@ export async function steeringFixture(legacy = false) {
       async start(turnId: string, input = "hold") {
         await runtime.startTurn(id!, turnId, input);
         await until(async () => (await calls()).filter(call => call.type === "prompt").length >= (turnId === "A" ? 1 : 2));
+        // The peer logs receipt before writing its prompt acknowledgement. An ordered
+        // native read ensures that acknowledgement has been consumed by the worker;
+        // receipt alone is not steering readiness. Delayed/failing preflight cases
+        // deliberately retain their original boundary.
+        if (input === "hold") await runtime.messages(id!);
       },
       async close() {
         await runtime.forceStopManaged(id!, owner);
