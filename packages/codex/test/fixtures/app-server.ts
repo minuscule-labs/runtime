@@ -115,6 +115,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         if (mutation === "user-text") items[0].content = [{ type: "text", text: "different input" }];
         if (mutation === "assistant-text") items.find(item => item.type === "agentMessage")!.text = "different answer";
         if (mutation === "tool-output") mcp.result = { content: [{ type: "text", text: "different persisted output" }] };
+        if (mutation === "command-output") items.find(item => item.type === "commandExecution")!.aggregatedOutput = "different command output";
       }
       result({ data, nextCursor: null }); return;
     }

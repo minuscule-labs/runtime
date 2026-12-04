@@ -71,7 +71,7 @@ test("native checkpoint accepts persisted MCP envelopes across resume and hashes
   assert.notDeepEqual(changed, second, "Native output changes must alter the sealed digest");
 });
 
-for (const mutation of ["tool-id", "tool-kind", "tool-name", "missing-tool", "tool-order", "user-text", "assistant-text"]) {
+for (const mutation of ["tool-id", "tool-kind", "tool-name", "missing-tool", "tool-order", "user-text", "assistant-text", "command-output"]) {
   test(`native checkpoint rejects changed observed ${mutation}`, async t => {
     const f = await fixture(t, "lifecycle-tool-history");
     const session = await f.start();

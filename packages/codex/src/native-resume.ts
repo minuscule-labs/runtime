@@ -42,9 +42,15 @@ export async function readNativeCheckpoint(rpc: CodexRpcProcess, threadId: strin
     // native turn/item identity, kind and order; keep user/assistant text exact.
     // The checkpoint still hashes every persisted item, including tool output,
     // and must match again after native shutdown before resume is authorized.
-    const projection = (values: RuntimeMessage[]) => values.map(message => message.role === "tool"
-      ? { role: message.role, toolName: message.toolName } : message);
-    if (JSON.stringify(canonical(projection(messages))) !== JSON.stringify(canonical(projection(expected.messages)))
+    const projection = (values: RuntimeMessage[], identities: CodexHistoryTool[]) => {
+      let toolIndex = 0;
+      return values.map(message => {
+        if (message.role !== "tool") return message;
+        return identities[toolIndex++]?.type === "mcpToolCall"
+          ? { role: message.role, toolName: message.toolName } : message;
+      });
+    };
+    if (JSON.stringify(canonical(projection(messages, tools))) !== JSON.stringify(canonical(projection(expected.messages, expected.tools)))
       || JSON.stringify(tools) !== JSON.stringify(expected.tools)) throw new Error("Codex native history is missing observed messages");
   }
   return { kind: "history", digest: hash.digest("hex"), turns, items };
