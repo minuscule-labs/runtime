@@ -6,19 +6,53 @@ import { record, type CodexRpcProcess } from "./rpc.js";
 
 export type CodexHistoryCheckpoint = { kind: "pending" } | { kind: "history"; digest: string; turns: number; items: number };
 
+export interface CodexHistoryTool {
+  turnId: string;
+  itemId: string;
+  type: string;
+  toolName: string;
+}
+
+export function historyTools(turnId: string, items: Iterable<Record<string, unknown>>): CodexHistoryTool[] {
+  return [...items].flatMap(item => {
+    const name = toolName(item);
+    return name && typeof item.id === "string" && typeof item.type === "string"
+      ? [{ turnId, itemId: item.id, type: item.type, toolName: name }] : [];
+  });
+}
+
 function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical);
   if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([key, data]) => [key, canonical(data)]));
   return value;
 }
 
-export async function readNativeCheckpoint(rpc: CodexRpcProcess, threadId: string, expectedMessages?: RuntimeMessage[]): Promise<CodexHistoryCheckpoint> {
+export async function readNativeCheckpoint(rpc: CodexRpcProcess, threadId: string,
+  expected?: { messages: RuntimeMessage[]; tools: CodexHistoryTool[] }): Promise<CodexHistoryCheckpoint> {
   const hash = createHash("sha256"); let turns = 0, items = 0;
+  const tools: CodexHistoryTool[] = [];
   const messages = await readNativeHistory(rpc, threadId, turn => {
     turns++; items += (turn.items as unknown[]).length;
+    tools.push(...historyTools(turn.id as string, turn.items as Record<string, unknown>[]));
     hash.update(JSON.stringify(canonical({ id: turn.id, status: turn.status, items: turn.items })) + "\n");
   });
-  if (expectedMessages && JSON.stringify(canonical(messages)) !== JSON.stringify(canonical(expectedMessages))) throw new Error("Codex native history is missing observed messages");
+  if (expected) {
+    // Codex persists MCP output as a serialized, possibly truncated envelope,
+    // whereas live notifications contain the original result. Bind tools by
+    // native turn/item identity, kind and order; keep user/assistant text exact.
+    // The checkpoint still hashes every persisted item, including tool output,
+    // and must match again after native shutdown before resume is authorized.
+    const projection = (values: RuntimeMessage[], identities: CodexHistoryTool[]) => {
+      let toolIndex = 0;
+      return values.map(message => {
+        if (message.role !== "tool") return message;
+        return identities[toolIndex++]?.type === "mcpToolCall"
+          ? { role: message.role, toolName: message.toolName } : message;
+      });
+    };
+    if (JSON.stringify(canonical(projection(messages, tools))) !== JSON.stringify(canonical(projection(expected.messages, expected.tools)))
+      || JSON.stringify(tools) !== JSON.stringify(expected.tools)) throw new Error("Codex native history is missing observed messages");
+  }
   return { kind: "history", digest: hash.digest("hex"), turns, items };
 }
 

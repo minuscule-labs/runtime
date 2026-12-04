@@ -9,7 +9,7 @@ import type {
 import { HostToolInvoker, hostToolDefinitions, type RuntimeHostToolTarget, runtimeInput, RUNTIME_INPUT_LIMITS, sessionProfile } from "@minu/runtime-core";
 import { finalResponse, normalizeCodexItem, toolName } from "./messages.js";
 import { CodexRpcProcess, CodexRpcResponseError, record, type CodexNotification, type CodexRpcOptions } from "./rpc.js";
-import { readNativeHistory, readNativeCheckpoint, type CodexHistoryCheckpoint, validateNativeResume, validateNativeThreadId } from "./native-resume.js";
+import { readNativeHistory, readNativeCheckpoint, historyTools, type CodexHistoryTool, type CodexHistoryCheckpoint, validateNativeResume, validateNativeThreadId } from "./native-resume.js";
 import { CodexNotInstalledError, CodexAuthRequiredError } from "./errors.js";
 import { CodexManagedClient } from "./managed-client.js";
 import { EVENT_LIMITS, safeCodexActivity } from "./event-stream.js";
@@ -120,6 +120,7 @@ interface Session {
   turns: Map<string, Execution>;
   active?: Execution;
   history: RuntimeMessage[];
+  historyTools: CodexHistoryTool[];
   streams: Set<EventStream>;
 }
 
@@ -189,7 +190,7 @@ export class CodexAgentRuntime implements AgentRuntime {
   async nativeHistoryCheckpoint(id: string): Promise<CodexHistoryCheckpoint> {
     const session = this.session(id);
     if (session.stopping || session.state !== "idle") throw new Error("Codex checkpoint requires idle native execution");
-    const value = await readNativeCheckpoint(session.rpc, session.threadId, structuredClone(session.history));
+    const value = await readNativeCheckpoint(session.rpc, session.threadId, structuredClone({ messages: session.history, tools: session.historyTools }));
     if (session.stopping || session.state !== "idle") throw new Error("Codex checkpoint changed during observation");
     return value;
   }
@@ -294,7 +295,10 @@ export class CodexAgentRuntime implements AgentRuntime {
         throw new Error("Codex did not apply the exact requested model");
       }
       if (effort && response.reasoningEffort !== effort) throw new Error("Codex did not apply the requested reasoning level");
-      const history = threadId ? await readNativeHistory(rpc, threadId) : [];
+      const observedTools: CodexHistoryTool[] = [];
+      const history = threadId ? await readNativeHistory(rpc, threadId, turn => {
+        observedTools.push(...historyTools(turn.id as string, turn.items as Record<string, unknown>[]));
+      }) : [];
       const metadata = (await nativeModels(rpc).catch(() => undefined))?.find(model => model.id === response.model);
       if (config.reasoningLevel !== undefined && metadata && !metadata.levels.includes(config.reasoningLevel)) throw new Error("Requested Codex model reasoning is unsupported");
       if (failure) throw failure;
@@ -304,7 +308,7 @@ export class CodexAgentRuntime implements AgentRuntime {
         public: publicSession, rpc, threadId: thread.id, model: response.model, metadata,
         ...(typeof response.modelProvider === "string" ? { provider: response.modelProvider } : {}),
         ...(typeof response.reasoningEffort === "string" ? { effort: response.reasoningEffort } : {}),
-        state: "idle", stopping: false, turns: new Map(), history, streams: new Set(),
+        state: "idle", stopping: false, turns: new Map(), history, historyTools: observedTools, streams: new Set(),
       };
       if (config.hostTools?.length) session.hostTools = new HostToolInvoker(config.hostTools);
       const live = session;
@@ -596,6 +600,7 @@ export class CodexAgentRuntime implements AgentRuntime {
     if (error && execution.hasImages) error = "Codex image turn failed";
     if (error) execution.turn.error = error;
     let originalPromptDeduplicated = false;
+    if (execution.nativeId) session.historyTools.push(...historyTools(execution.nativeId, execution.items.values()));
     for (const item of execution.items.values()) {
       const message = normalizeCodexItem(item);
       if (!message) continue;
