@@ -54,6 +54,47 @@ test("host declarations and private targets are bounded data, without remote sch
     assert.throws(() => hostToolTarget({ origin, token }));
 });
 
+test("the bounded catalogue accepts six tools and preserves trusted read replay policy", () => {
+  const catalogue = Array.from({ length: 6 }, (_, index) => ({ ...definitions[0], name: `conversation_${index}`,
+    ...(index < 5 ? { replayPolicy: "revalidate" as const } : {}) }));
+  assert.deepEqual(hostToolDefinitions(catalogue), catalogue);
+  assert.equal(HOST_TOOL_LIMITS.tools, 8);
+  for (const replayPolicy of [null, true, "cache", "revalidate ", 0])
+    assert.throws(() => hostToolDefinitions([{ ...definitions[0], replayPolicy }]));
+  assert.throws(() => hostToolDefinitions(Array.from({ length: 9 }, (_, index) => ({ ...definitions[0], name: `tool_${index}` }))));
+  assert.throws(() => hostToolDefinitions(catalogue.map(tool => ({ ...tool, description: "x".repeat(2000),
+    inputSchema: { type: "object", additionalProperties: false, description: "x".repeat(2000) } }))));
+});
+
+test("Pi loads six native tools and repeats read callbacks under current host authority", async () => {
+  const catalogue = Array.from({ length: 6 }, (_, index) => ({ ...definitions[0], name: `conversation_${index}`,
+    ...(index < 5 ? { replayPolicy: "revalidate" as const } : {}) }));
+  let permitted = true;
+  const h = await host(async () => { if (!permitted) throw new Error("access removed"); return { marker: "permitted" }; });
+  const turn = { operationId: "actual-read-turn" };
+  const worker = await createOwnedHostTools({ definitions: catalogue, getTurn: () => turn });
+  const previous = { origin: process.env.MINU_RUNTIME_HOST_TOOL_ORIGIN, token: process.env.MINU_RUNTIME_HOST_TOOL_TOKEN };
+  try {
+    worker.configure(h.target);
+    process.env.MINU_RUNTIME_HOST_TOOL_ORIGIN = worker.extensionTarget.origin;
+    process.env.MINU_RUNTIME_HOST_TOOL_TOKEN = worker.extensionTarget.token;
+    const tools: ToolDefinition[] = [];
+    await nativeHostTools({ registerTool(tool: ToolDefinition) { tools.push(tool); } } as unknown as ExtensionAPI);
+    assert.equal(tools.length, 6);
+    assert.equal(Object.hasOwn(tools[0], "replayPolicy"), false, "host replay authority is not a model-visible tool property");
+    const invoke = () => tools[0].execute("same-read", { task: "narrow" }, new AbortController().signal, undefined, {} as never);
+    assert.match(JSON.stringify((await invoke()).content), /permitted/);
+    permitted = false;
+    await assert.rejects(invoke());
+    assert.equal(h.calls.length, 2);
+    assert.deepEqual(h.calls.map(call => call.operationId), [turn.operationId, turn.operationId]);
+  } finally {
+    if (previous.origin === undefined) delete process.env.MINU_RUNTIME_HOST_TOOL_ORIGIN; else process.env.MINU_RUNTIME_HOST_TOOL_ORIGIN = previous.origin;
+    if (previous.token === undefined) delete process.env.MINU_RUNTIME_HOST_TOOL_TOKEN; else process.env.MINU_RUNTIME_HOST_TOOL_TOKEN = previous.token;
+    await worker.close(); await h.close();
+  }
+});
+
 test("owned extension invokes declared tools using the actual worker turn, never caller-supplied authority", async () => {
   let turn: { operationId: string } | undefined;
   const h = await host(async () => ({ outcome: "passed", summary: "Only explicit child result" }));

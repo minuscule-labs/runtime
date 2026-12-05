@@ -4,6 +4,8 @@ export interface RuntimeHostToolDefinition {
   inputSchema: Record<string, unknown>;
   /** Trusted host execution budget; zero delegates the deadline to the host. Never a model argument. */
   timeoutMs?: number;
+  /** Replayed reads must reach the host for fresh authorization, rather than reuse a retained response. */
+  replayPolicy?: "revalidate";
 }
 /** Private owner-supplied callback. Never include this in model input or persisted launch config. */
 export interface RuntimeHostToolTarget { origin: string; token: string }
@@ -14,7 +16,7 @@ export interface RuntimeHostToolCall {
   operationId: string;
   arguments: Record<string, unknown>;
 }
-export const HOST_TOOL_LIMITS = Object.freeze({ tools: 4, declarationBytes: 16_384, requestBytes: 65_536,
+export const HOST_TOOL_LIMITS = Object.freeze({ tools: 8, declarationBytes: 16_384, requestBytes: 65_536,
   responseBytes: 65_536, calls: 4, callMs: 5 * 60_000 });
 
 function invalid(): never { throw new Error("Invalid native host tool configuration"); }
@@ -41,14 +43,16 @@ export function hostToolDefinitions(value: unknown): RuntimeHostToolDefinition[]
   if (!Array.isArray(value) || value.length > HOST_TOOL_LIMITS.tools) invalid();
   const result = value.map(item => {
     if (!item || typeof item !== "object" || Array.isArray(item)
-      || Object.keys(item).some(key => !["name", "description", "inputSchema", "timeoutMs"].includes(key))
+      || Object.keys(item).some(key => !["name", "description", "inputSchema", "timeoutMs", "replayPolicy"].includes(key))
       || typeof item.name !== "string" || !/^[a-z][a-z0-9_]{0,63}$/.test(item.name)
       || typeof item.description !== "string" || !item.description.trim() || item.description.length > 2000
-      || (item.timeoutMs !== undefined && (!Number.isSafeInteger(item.timeoutMs) || item.timeoutMs < 0 || item.timeoutMs > 2_147_483_647))) invalid();
+      || (item.timeoutMs !== undefined && (!Number.isSafeInteger(item.timeoutMs) || item.timeoutMs < 0 || item.timeoutMs > 2_147_483_647))
+      || (item.replayPolicy !== undefined && item.replayPolicy !== "revalidate")) invalid();
     const schema = jsonSchema(item.inputSchema) as Record<string, unknown>;
     if (!schema || schema.type !== "object" || schema.additionalProperties !== false) invalid();
     return { name: item.name, description: item.description, inputSchema: schema,
-      ...(item.timeoutMs !== undefined ? { timeoutMs: item.timeoutMs } : {}) };
+      ...(item.timeoutMs !== undefined ? { timeoutMs: item.timeoutMs } : {}),
+      ...(item.replayPolicy !== undefined ? { replayPolicy: item.replayPolicy } : {}) };
   });
   if (new Set(result.map(item => item.name)).size !== result.length
     || new TextEncoder().encode(JSON.stringify(result)).byteLength > HOST_TOOL_LIMITS.declarationBytes) invalid();

@@ -269,7 +269,7 @@ export class CodexAgentRuntime implements AgentRuntime {
       const overrides = config.skillIds === undefined ? {} : await skillOverrides(rpc, cwd, config.skillIds);
       const method = threadId ? "thread/resume" : "thread/start";
       const response = record(await rpc.request(method, {
-        ...(config.hostTools?.length && !threadId ? { dynamicTools: hostToolDefinitions(config.hostTools).map(({ timeoutMs: _timeout, ...tool }) => ({
+        ...(config.hostTools?.length && !threadId ? { dynamicTools: hostToolDefinitions(config.hostTools).map(({ timeoutMs: _timeout, replayPolicy: _replay, ...tool }) => ({
           type: "function", ...tool, deferLoading: false,
         })) } : {}),
         ...(threadId ? { threadId, excludeTurns: true } : managedCreation ? { ephemeral: false } : {}),

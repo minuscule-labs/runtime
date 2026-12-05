@@ -1,6 +1,6 @@
 # Owned host tools
 
-Pi, Codex and Claude Code managed sessions can opt into at most four JSON-schema
+Pi, Codex and Claude Code managed sessions can opt into at most eight JSON-schema
 native tools using `AgentStartConfig.hostTools`. The owner configures an existing
 worker with `configureHostTools(managedSessionId, ownerId, { origin, token })`.
 Configuration does not discover, create, resume, replace or send to a session.
@@ -23,8 +23,8 @@ the same operating-system user.
 | Claude Code | A private SDK-hosted MCP server exposes the original JSON schemas. The namespace is derived from the actual native session identity, so it remains stable across cold resume and avoids replacing user MCP names. The handler matches `claudecode/toolUseId` metadata to the ordered top-level SDK tool stream. Observations alone do not authorize a callback. |
 
 Results return at the original pending tool boundary; no extra user message or
-parent turn is synthesized. Children can receive no declarations, as Channels
-requires for one-level focused tasks. Idle, undeclared, stale and mismatched calls
+parent turn is synthesized. Hosts can declare a smaller catalogue for children,
+such as read tools without further delegation. Idle, undeclared, stale and mismatched calls
 fail before host effects. Claude rejects reuse of a native call ID by another
 turn and retains at most 4096 native host-call identity tombstones per worker;
 reaching that bound requires a new session rather than weakening the stale-call
@@ -36,6 +36,15 @@ Requests/results are bounded at 64 KiB, declarations at 16 KiB, and concurrent
 calls at four. Native-call responses are retained in a bounded live replay window;
 matching requests reuse the pending/completed result, while conflicting reuse
 rejects. Durable task identity and restart recovery remain the host's job.
+
+For permission-sensitive reads, set trusted declaration property
+`replayPolicy: "revalidate"`. A settled repeat of the same native call then invokes
+the host again for current authorization; it cannot reuse the old response.
+Matching pending duplicates reject instead of sharing that response, and changed
+arguments still reject. The property is private transport policy, not a model
+argument or Codex dynamic-tool field. Pi already makes a fresh host callback for
+each invocation. Omit it to retain existing delegation replay behavior. This
+does not recall data already delivered into a model's context.
 
 `timeoutMs` is trusted launch configuration. Omission uses five minutes; zero
 removes the Runtime invocation deadline and leaves timing to the authenticated

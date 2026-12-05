@@ -62,6 +62,20 @@ test("Codex stale native thread is denied before the host callback", async t => 
   assert.match((await f.runtime.messages(session.id)).at(-1)!.content, /Native host tool denied/);
 });
 
+test("Codex declares six tools without exposing trusted replay policy to the native engine", async t => {
+  const f = await fixture(t);
+  const catalogue = [definitions[0], ...Array.from({ length: 5 }, (_, index) => ({ ...definitions[0],
+    name: `conversation_${index}`, replayPolicy: "revalidate" as const }))];
+  const session = await f.runtime.start({ cwd: f.cwd, hostTools: catalogue }); f.sessions.push(session.id);
+  await f.runtime.configureNativeHostTools(session.id, f.target);
+  await f.runtime.send(session.id, "Delegate a check");
+  const frames = (await readFile(f.log, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+  const tools = frames.find(frame => frame.method === "thread/start").params.dynamicTools;
+  assert.equal(tools.length, 6);
+  assert.ok(tools.every((tool: Record<string, unknown>) => !("replayPolicy" in tool) && !("timeoutMs" in tool)));
+  assert.equal(f.calls.length, 1);
+});
+
 test("Codex interrupt drains while a host callback waits and cancels upstream I/O", async t => {
   const f = await fixture(t); f.hold();
   const session = await f.runtime.start({ cwd: f.cwd, hostTools: definitions }); f.sessions.push(session.id);
