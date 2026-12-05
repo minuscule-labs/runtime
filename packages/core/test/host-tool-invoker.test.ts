@@ -11,17 +11,17 @@ function execution(id = "actual-operation") {
   return { controller, value: { operationId: id, signal: controller.signal } };
 }
 async function fixture(t: import("node:test").TestContext) {
-  let calls = 0, cancelled = 0, hold = false;
+  let calls = 0, cancelled = 0, hold = false, denied = false;
   const server = createServer((req, res) => { void (async () => {
     for await (const _ of req) { /* drain bounded fixture input */ }
     calls++;
     if (hold) await new Promise<void>(resolve => res.once("close", () => { cancelled++; resolve(); }));
-    if (!res.destroyed) { res.writeHead(200, { "content-type": "application/json" }); res.end('{"ok":true}'); }
+    if (!res.destroyed) { res.writeHead(denied ? 403 : 200, { "content-type": "application/json" }); res.end('{"ok":true}'); }
   })().catch(() => res.destroy()); });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(async () => { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); });
   return { target: { origin: `http://127.0.0.1:${(server.address() as { port: number }).port}`, token: "a".repeat(43) },
-    calls: () => calls, cancelled: () => cancelled, hold() { hold = true; } };
+    calls: () => calls, cancelled: () => cancelled, hold() { hold = true; }, deny() { denied = true; } };
 }
 async function until(check: () => boolean) {
   const end = Date.now() + 3000;
@@ -39,6 +39,28 @@ test("host invoker reuses matching native calls and rejects conflicting reuse", 
   assert.equal(f.calls(), 1);
   await invoker.invoke(execution("next-operation").value, "check", "call", {});
   assert.equal(f.calls(), 2);
+});
+test("revalidated read replay calls the host again and cannot release a previously authorized result", async t => {
+  const f = await fixture(t), invoker = new HostToolInvoker([{ ...definition, replayPolicy: "revalidate" }]), turn = execution();
+  t.after(() => invoker.close()); invoker.configure(f.target);
+  assert.deepEqual(await invoker.invoke(turn.value, "check", "read", {}), { ok: true });
+  f.deny();
+  await assert.rejects(invoker.invoke(turn.value, "check", "read", {}), /Native host tool unavailable/);
+  assert.equal(f.calls(), 2, "current resource access is checked for the same native call after revocation");
+  await assert.rejects(invoker.invoke(turn.value, "check", "read", { changed: true }));
+  assert.equal(f.calls(), 2, "a failed revalidation still retains the native argument fingerprint");
+});
+test("pending revalidated read duplicates are refused rather than sharing an authorized result", async t => {
+  const f = await fixture(t); f.hold();
+  const invoker = new HostToolInvoker([{ ...definition, replayPolicy: "revalidate" }]), turn = execution();
+  t.after(() => invoker.close()); invoker.configure(f.target);
+  const pending = assert.rejects(invoker.invoke(turn.value, "check", "read", {}));
+  await until(() => f.calls() === 1);
+  await assert.rejects(invoker.invoke(turn.value, "check", "read", {}));
+  await assert.rejects(invoker.invoke(turn.value, "check", "read", { changed: true }));
+  assert.equal(f.calls(), 1, "duplicates do not consume extra physical host calls");
+  turn.controller.abort();
+  await pending; await until(() => f.cancelled() === 1);
 });
 for (const cause of ["execution", "revocation", "caller"] as const) test(`host invoker ${cause} cancellation stops physical HTTP I/O`, async t => {
   const f = await fixture(t); f.hold();
