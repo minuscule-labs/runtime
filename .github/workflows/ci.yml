@@ -30,6 +30,8 @@ jobs:
       - run: pnpm test
       - name: Validate parity inventory and execution reporting
         run: pnpm test:parity-inventory
+      - name: Verify opt-in native harness runner contracts
+        run: pnpm test:native-runner
       - name: Verify shared adapter conformance
         run: node test/run-headless-conformance.mjs
         env:
