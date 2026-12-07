@@ -54,20 +54,20 @@ test("host declarations and private targets are bounded data, without remote sch
     assert.throws(() => hostToolTarget({ origin, token }));
 });
 
-test("the bounded catalogue accepts six tools and preserves trusted read replay policy", () => {
-  const catalogue = Array.from({ length: 6 }, (_, index) => ({ ...definitions[0], name: `conversation_${index}`,
+test("the bounded catalogue accepts nine tools and preserves trusted read replay policy", () => {
+  const catalogue = Array.from({ length: 9 }, (_, index) => ({ ...definitions[0], name: `conversation_${index}`,
     ...(index < 5 ? { replayPolicy: "revalidate" as const } : {}) }));
   assert.deepEqual(hostToolDefinitions(catalogue), catalogue);
-  assert.equal(HOST_TOOL_LIMITS.tools, 8);
+  assert.equal(HOST_TOOL_LIMITS.tools, 12);
   for (const replayPolicy of [null, true, "cache", "revalidate ", 0])
     assert.throws(() => hostToolDefinitions([{ ...definitions[0], replayPolicy }]));
-  assert.throws(() => hostToolDefinitions(Array.from({ length: 9 }, (_, index) => ({ ...definitions[0], name: `tool_${index}` }))));
+  assert.throws(() => hostToolDefinitions(Array.from({ length: 13 }, (_, index) => ({ ...definitions[0], name: `tool_${index}` }))));
   assert.throws(() => hostToolDefinitions(catalogue.map(tool => ({ ...tool, description: "x".repeat(2000),
     inputSchema: { type: "object", additionalProperties: false, description: "x".repeat(2000) } }))));
 });
 
-test("Pi loads six native tools and repeats read callbacks under current host authority", async () => {
-  const catalogue = Array.from({ length: 6 }, (_, index) => ({ ...definitions[0], name: `conversation_${index}`,
+test("Pi loads nine native tools and repeats read callbacks under current host authority", async () => {
+  const catalogue = Array.from({ length: 9 }, (_, index) => ({ ...definitions[0], name: `conversation_${index}`,
     ...(index < 5 ? { replayPolicy: "revalidate" as const } : {}) }));
   let permitted = true;
   const h = await host(async () => { if (!permitted) throw new Error("access removed"); return { marker: "permitted" }; });
@@ -80,7 +80,7 @@ test("Pi loads six native tools and repeats read callbacks under current host au
     process.env.MINU_RUNTIME_HOST_TOOL_TOKEN = worker.extensionTarget.token;
     const tools: ToolDefinition[] = [];
     await nativeHostTools({ registerTool(tool: ToolDefinition) { tools.push(tool); } } as unknown as ExtensionAPI);
-    assert.equal(tools.length, 6);
+    assert.equal(tools.length, 9);
     assert.equal(Object.hasOwn(tools[0], "replayPolicy"), false, "host replay authority is not a model-visible tool property");
     const invoke = () => tools[0].execute("same-read", { task: "narrow" }, new AbortController().signal, undefined, {} as never);
     assert.match(JSON.stringify((await invoke()).content), /permitted/);

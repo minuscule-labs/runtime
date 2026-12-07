@@ -16,7 +16,7 @@ export interface RuntimeHostToolCall {
   operationId: string;
   arguments: Record<string, unknown>;
 }
-export const HOST_TOOL_LIMITS = Object.freeze({ tools: 8, declarationBytes: 16_384, requestBytes: 65_536,
+export const HOST_TOOL_LIMITS = Object.freeze({ tools: 12, declarationBytes: 16_384, requestBytes: 65_536,
   responseBytes: 65_536, calls: 4, callMs: 5 * 60_000 });
 
 function invalid(): never { throw new Error("Invalid native host tool configuration"); }

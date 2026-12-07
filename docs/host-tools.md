@@ -1,6 +1,6 @@
 # Owned host tools
 
-Pi, Codex and Claude Code managed sessions can opt into at most eight JSON-schema
+Pi, Codex and Claude Code managed sessions can opt into at most twelve JSON-schema
 native tools using `AgentStartConfig.hostTools`. The owner configures an existing
 worker with `configureHostTools(managedSessionId, ownerId, { origin, token })`.
 Configuration does not discover, create, resume, replace or send to a session.

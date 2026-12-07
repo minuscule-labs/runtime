@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
+import { hostToolDefinitions, HOST_TOOL_LIMITS } from "../src/host-tools.js";
 import { HostToolInvoker } from "../src/host-tool-invoker.js";
 
 const definition = { name: "check", description: "Run a check", timeoutMs: 0,
@@ -81,4 +82,13 @@ test("host invoker applies finite execution deadlines without leaking credential
     assert.doesNotMatch(String(error), new RegExp(f.target.token)); return true;
   });
   await until(() => f.cancelled() === 1);
+});
+
+
+test("expanded native catalogue accepts collaboration tools while retaining count and byte caps", () => {
+  const tools=Array.from({length:12},(_,i)=>({...definition,name:`tool_${i}`}));
+  assert.equal(hostToolDefinitions(tools).length,12);
+  assert.throws(()=>hostToolDefinitions([...tools,{...definition,name:"over_limit"}]));
+  assert.throws(()=>hostToolDefinitions(tools.map(t=>({...t,description:"x".repeat(1800)}))));
+  assert.equal(HOST_TOOL_LIMITS.declarationBytes,16384);
 });
