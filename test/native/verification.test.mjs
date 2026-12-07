@@ -47,10 +47,12 @@ async function fixture(scenario = "healthy") {
         async getManagedSession(_id, owner) { return owner === "wrong-owner" || !state.exists ? undefined : { state: state.suspended ? "suspended" : "active" }; },
         async listManagedSessions() { return state.exists ? [{ id: "owned" }] : []; },
         async forceStopManaged() { state.stops++; state.suspended = true; if (scenario === "cleanup") throw Error("unknown exit"); },
-        async destroy() { state.exists = false; if (scenario === "deleted-history") await rm(historyFile); },
+        async destroy() { state.exists = false; if (scenario === "deleted-history") await rm(historyFile, { force: true });
+          if (scenario === "rewritten-history") await writeFile(historyFile, "rewritten"); },
       };
     },
-    async observe() { return { identity: scenario === "identity" && state.resumed ? "different" : "same",
+    async observe() { return { identity: scenario === "identity" && state.resumed
+      || scenario === "late-identity" && state.submissions.length === 2 && state.suspended ? "different" : "same",
       pid: state.resumed ? 102 : 101, historyFile }; },
     async assertStopped() { if (!state.suspended || scenario === "cleanup") throw Error("worker still present"); },
   };
@@ -77,7 +79,7 @@ test("native history runner proves tool output, cold resume, undisclosed recall 
   } finally { await f.close(); }
 });
 
-for (const scenario of ["response", "identity", "replay", "reread", "cleanup", "deleted-history", "startup"]) {
+for (const scenario of ["response", "identity", "late-identity", "replay", "reread", "cleanup", "deleted-history", "rewritten-history", "startup"]) {
   test("native runner fails closed without retry: " + scenario, async () => {
     const f = await fixture(scenario);
     try {

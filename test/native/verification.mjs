@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID } from "node:crypto";
-import { writeFile, access } from "node:fs/promises";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 const projection = messages => messages.map(({ role, content, toolName }) => ({ role, content, toolName }));
+async function historyDigest(file) {
+  const digest = createHash("sha256");
+  for await (const chunk of createReadStream(file)) digest.update(chunk);
+  return digest.digest("hex");
+}
 
 /** Public Runtime operations only. Profiles observe their own private resume material. */
 export async function verifyHistory({ profile, workspace, selection, save, report, signal, turnTimeoutMs = 120_000 }) {
@@ -85,16 +91,18 @@ export async function verifyHistory({ profile, workspace, selection, save, repor
     await step("second_suspend");
     await runtime.suspend(id, owner);
     assert.equal((await runtime.getManagedSession(id, owner))?.state, "suspended");
-    await observe("suspended");
+    const final = await observe("suspended");
+    assert.equal(final.identity, before.identity, "The second suspension must retain native identity");
     await profile.assertStopped(resumed);
     report.checks.secondCleanSuspend = true;
+    const retainedDigest = await historyDigest(final.historyFile);
     await step("destroy");
     await runtime.destroy(id, owner);
     assert.equal(await runtime.getManagedSession(id, owner), undefined);
-    await access(before.historyFile);
+    id = undefined;
+    assert.equal(await historyDigest(final.historyFile), retainedDigest, "Destroy must not rewrite native history");
     report.checks.nativeHistoryRetainedAfterDestroy = true;
     report.checks.runtimeMetadataDestroyed = true;
-    id = undefined;
     // Only the CLI's final source/artifact/native-version checks can publish PASS.
     report.historyChecksPassed = true;
   } catch {
