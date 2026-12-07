@@ -3,7 +3,8 @@ import test from "node:test";
 import { mkdtemp, mkdir, writeFile, readFile, access, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { verifyHistory } from "./verification.mjs";
@@ -149,4 +150,55 @@ test("artifact mode rejects changed installed bytes despite matching version and
     await assert.rejects(artifactEvidence(options), /differs/);
     await assert.rejects(artifactEvidence({ ...options, expectedSha256: "0".repeat(64) }), /checksum/);
   } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("cancelled preflight cannot become a pass and closes its native probe", { timeout: 15_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "native-runner-cancel-"));
+  const executable = join(directory, "native-peer"), gate = join(directory, "release");
+  const started = join(directory, "started"), signalSeen = join(directory, "signal-seen"), witness = join(directory, "signal.mjs");
+  const output = join(directory, "evidence");
+  const waitFor = async file => {
+    const deadline = Date.now() + 8_000;
+    while (true) {
+      try { await access(file); return; } catch {}
+      assert.ok(Date.now() < deadline, "controlled native preflight did not reach its barrier");
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  };
+  await writeFile(witness, 'import {writeFileSync} from "node:fs";\nprocess.on("SIGINT",()=>setImmediate(()=>writeFileSync('
+    + JSON.stringify(signalSeen) + ',"seen")));\n');
+  await writeFile(executable, '#!/usr/bin/env node\n'
+    + 'const fs=require("fs"),readline=require("readline");\n'
+    + 'if(process.argv.includes("--version")){console.log("1.0.0");process.exit(0);}\n'
+    + 'fs.writeFileSync(' + JSON.stringify(started) + ',String(process.pid));\n'
+    + 'readline.createInterface({input:process.stdin}).on("close",()=>process.exit(0)).on("line",line=>{\n'
+    + 'const r=JSON.parse(line),reply=data=>console.log(JSON.stringify({type:"response",command:r.type,id:r.id,success:true,data}));\n'
+    + 'if(r.type==="get_available_models"){const timer=setInterval(()=>{if(!fs.existsSync(' + JSON.stringify(gate)
+    + '))return;clearInterval(timer);reply({models:[{provider:"fixture",id:"fixture-model",reasoning:true}]});},5);}\n'
+    + 'else if(r.type==="get_state")reply({sessionId:"fixture-probe",model:{provider:"fixture",id:"fixture-model"},thinkingLevel:"minimal",isStreaming:false});\n'
+    + 'else if(r.type==="get_commands")reply({commands:[]});else reply({});\n});\n', { mode: 0o700 });
+  const child = spawn(process.execPath, ["--import", witness, cli, "--preflight", "--adapter", "pi",
+    "--provider", "fixture", "--model", "fixture-model", "--reasoning", "minimal", "--output", output, "--command", executable],
+  { env: { ...process.env, CI: "1" }, stdio: ["ignore", "pipe", "pipe"] });
+  child.stdout.resume(); child.stderr.resume();
+  const exited = once(child, "exit");
+  try {
+    await waitFor(started);
+    child.kill("SIGINT");
+    await waitFor(signalSeen); // setImmediate runs after the CLI's signal callback.
+    await writeFile(gate, "release");
+    const [code] = await exited;
+    assert.equal(code, 1, "a cancelled preflight must fail");
+    const report = JSON.parse(await readFile(join(output, "report.json"), "utf8"));
+    assert.equal(report.result, "FAIL");
+    assert.equal(report.failure, "cancelled");
+    assert.equal(report.genuinePromptsAttempted, 0);
+    const pid = Number(await readFile(started, "utf8"));
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  } finally {
+    await writeFile(gate, "release");
+    if (child.exitCode === null) child.kill("SIGTERM");
+    await exited;
+    await rm(directory, { recursive: true, force: true });
+  }
 });

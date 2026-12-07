@@ -68,6 +68,7 @@ if (values.help) {
       || !capabilities.reasoningLevels.includes(values.reasoning)) throw new Error("Requested native selection is unavailable");
     report.stage = "native_history_store"; await save();
     await profile.prepareHistoryStore();
+    controller.signal.throwIfAborted();
     report.checks.modelFreePreflight = true;
     await save();
     if (!values.preflight) {
@@ -81,6 +82,7 @@ if (values.help) {
       if (artifactMode) assert.deepEqual(await artifactEvidence({ artifact: resolve(values.artifact), expectedSha256: values.sha256,
         packageRoot: resolve(values["package-root"]), files: descriptor.files }), report.artifact, "Artifact installation changed during verification");
       report.checks.executedIdentityStable = true;
+      controller.signal.throwIfAborted();
       report.stage = "complete";
       report.result = "PASS";
     }
