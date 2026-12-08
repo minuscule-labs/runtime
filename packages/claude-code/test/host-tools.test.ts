@@ -60,9 +60,9 @@ test("Claude SDK server preserves its JSON schema and forwards observed native i
   assert.doesNotMatch(JSON.stringify(result), new RegExp(f.h.target.token));
 });
 
-test("Claude six-tool SDK catalogue revalidates replayed reads after host access removal", async t => {
+test("Claude nine-tool SDK catalogue revalidates replayed reads after host access removal", async t => {
   const h = await host(t), controller = new AbortController();
-  const catalogue = Array.from({ length: 6 }, (_, index) => ({ ...definitions[0], name: `conversation_${index}`,
+  const catalogue = Array.from({ length: 9 }, (_, index) => ({ ...definitions[0], name: `conversation_${index}`,
     ...(index < 5 ? { replayPolicy: "revalidate" as const } : {}) }));
   const bridge = new ClaudeCodeHostTools(catalogue);
   const execution = { operationId: "actual-read-operation", signal: controller.signal };
@@ -72,7 +72,7 @@ test("Claude six-tool SDK catalogue revalidates replayed reads after host access
   t.after(async () => { controller.abort(); bridge.close(); await client.close(); await bridge.server.instance.close(); });
   bridge.configure(h.target);
   const listed = (await client.listTools()).tools;
-  assert.equal(listed.length, 6);
+  assert.equal(listed.length, 9);
   assert.ok(listed.every(tool => !("replayPolicy" in tool)));
   bridge.observe("same-read", `mcp__${bridge.serverName}__conversation_0`, execution);
   const call = () => client.callTool({ name: "conversation_0", arguments: { task: "narrow" },
