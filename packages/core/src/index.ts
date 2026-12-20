@@ -101,6 +101,8 @@ export interface AgentTurn {
   input: string;
   response?: RuntimeMessage;
   error?: string;
+  /** Bounded pre-dispatch classification; consumers must not parse error text. */
+  failureCode?: "claude_skills_unavailable" | "claude_skill_discovery_failed";
   createdAt: string;
   updatedAt: string;
 }

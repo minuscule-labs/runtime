@@ -427,11 +427,52 @@ test("managed launch selections are validated, persisted in launchConfig and re-
   await resumed.send(session.id, "second"); await resumed.stop(session.id); await resumed.destroy(session.id, "owner");
 });
 
+test("failed probe cannot establish that selected skills are missing", async t => {
+  const f = await fixture(t, { MINU_CLAUDE_FIXTURE_MODE: "startup-exit" });
+  await assert.rejects(f.runtime.startManaged({ cwd: f.cwd, skillIds: ["review"] }, "owner"),
+    { name: "ClaudeCodeSkillSelectionError", code: "claude_skill_discovery_failed" });
+  assert.deepEqual(await f.runtime.listManagedSessions("owner"), []);
+});
+
+for (const [commands, code] of [["[]", "claude_skills_unavailable"], ["null", "claude_skill_discovery_failed"]] as const) {
+  test(`managed skill preflight: ${code} before manifest or dispatch`, async t => {
+    const f = await fixture(t, { MINU_CLAUDE_FIXTURE_COMMANDS: commands });
+    await assert.rejects(f.runtime.startManaged({ cwd: f.cwd, skillIds: Array.from({ length: 17 }, (_, i) => `private-${i}`) }, "owner"),
+      { name: "ClaudeCodeSkillSelectionError", code });
+    assert.deepEqual(await f.runtime.listManagedSessions("owner"), []);
+    await assert.rejects(readFile(join(f.root, "native-pid")), { code: "ENOENT" });
+  });
+
+  test(`managed native open: ${code} remains fenced without dispatch or replay`, async t => {
+    const f = await fixture(t, { MINU_CLAUDE_FIXTURE_COMMANDS: COMMANDS, MINU_CLAUDE_FIXTURE_OPEN_COMMANDS: commands });
+    const log = join(f.root, "user-input");
+    f.options.nativeOptions!.env!.MINU_CLAUDE_FIXTURE_USER_LOG = log;
+    const runtime = f.controller();
+    const session = await runtime.startManaged({ cwd: f.cwd, skillIds: ["review"] }, "owner");
+    const turn = await runtime.startTurn(session.id, "one", "do not replay");
+    assert.equal(turn.status, "failed");
+    assert.equal(turn.failureCode, code);
+    assert.equal(turn.error, code === "claude_skills_unavailable"
+      ? "Claude Code did not report one or more selected skills. Review Skills before starting a new session."
+      : "Claude Code skill discovery failed. Retry discovery before starting a new session.");
+    assert.deepEqual(await runtime.startTurn(session.id, "one", "do not replay"), turn);
+    await assert.rejects(runtime.startTurn(session.id, "two", "new"));
+    await runtime.forceStopManaged(session.id, "owner");
+    await assert.rejects(runtime.resume(session.id, "owner", { allowStopped: true }));
+    const state = (await f.read(session.id))!;
+    assert.equal(state.native.state, "creating");
+    assert.equal(state.lastDispatch.state, "none");
+    assert.equal(state.worker.state, "none");
+    await assert.rejects(readFile(log), { code: "ENOENT" });
+  });
+}
+
 test("managed unsupported selections are refused before any manifest or worker exists", async t => {
   const f = await fixture(t, { MINU_CLAUDE_FIXTURE_MODELS: MODELS, MINU_CLAUDE_FIXTURE_COMMANDS: COMMANDS });
   for (const config of [{ model: { provider: "anthropic", id: "gone" } }, { model: { provider: "x", id: "sonnet" } }, { reasoningLevel: "xhigh" as const },
     { reasoningLevel: "minimal" as const }, { skillIds: ["compact"] }, { skillIds: ["missing"] }, { skillIds: ["review", "review"] }]) {
-    await assert.rejects(f.runtime.startManaged({ cwd: f.cwd, ...config } as never, "owner"), /unavailable/);
+    await assert.rejects(f.runtime.startManaged({ cwd: f.cwd, ...config } as never, "owner"),
+      config.skillIds?.length === 1 ? { code: "claude_skills_unavailable" } : /unavailable/);
   }
   assert.deepEqual(await f.runtime.listManagedSessions("owner"), []);
   await assert.rejects(readFile(join(f.root, "native-pid")), { code: "ENOENT" });

@@ -12,7 +12,7 @@ import { ClaudeCodeManagedStore, type ClaudeCodeManagedManifest, type ClaudeCode
 import { decodeClaudeCodeWorkerRegistration, encodeClaudeCodeWorkerRegistration, type ClaudeCodeWorkerRegistrationScope } from "./worker-registration.js";
 import { probeClaudeCode } from "./probe.js";
 import { claudeCodeProfile, projectClaudeCodeIntegrations } from "./session-observe.js";
-import { claudeCodeSupportsImages } from "./launch-options.js";
+import { ClaudeCodeSkillSelectionError, claudeCodeSupportsImages } from "./launch-options.js";
 import { requireClaudeCodePolicy } from "./worker-lifecycle.js";
 import { turnId as callerTurnId } from "./worker-protocol.js";
 import { Queue } from "./queue.js";
@@ -199,9 +199,13 @@ class ManagedSession implements AgentRuntime {
       context.manifest = await context.lease.beginDispatch(context.manifest.revision, this.scope.generation, identity);
       execution.identity = identity;
       await this.native!.startMappedTurn(turnId, normalized.input, identity.nativeMessageId, normalized.images.length ? normalized.images : undefined);
-    } catch {
+    } catch (error) {
       this.unavailable = true;
-      this.finish(execution, { ...execution.turn, status: "failed", error: "Managed Claude Code preparation or dispatch failed; outcome unavailable" });
+      this.finish(execution, { ...execution.turn, status: "failed", ...(
+        !execution.identity && error instanceof ClaudeCodeSkillSelectionError
+          ? { failureCode: error.code, error: error.message }
+          : { error: "Managed Claude Code preparation or dispatch failed; outcome unavailable" }
+      ) });
       // Retain known handles for cleanup retries; never clear creating/dispatch uncertainty.
       await this.native?.runtime.stop(id).catch(() => {});
     }
