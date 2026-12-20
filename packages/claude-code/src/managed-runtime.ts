@@ -8,7 +8,7 @@ import type { ChildProcess } from "node:child_process";
 import { runtimeInput, type AgentRuntime, type AgentStartConfig, type ManagedAgentSession, type ManagedSessionSummary,
   type RuntimeImageContent, type RuntimeActivityOptions, type RuntimeLaunchCapabilities } from "@minu/runtime-core";
 import { CLAUDE_CODE_FORBIDDEN_ENV, ClaudeCodeAuthRequiredError, ClaudeCodeNotInstalledError, ClaudeCodeUnsupportedVersionError, claudeCodeNativeEnvironment, resolveClaudeCodeConfigRoot } from "./native-config.js";
-import { claudeCodeCapabilities, validateClaudeCodeSelection, verifyClaudeCodeSelection } from "./launch-options.js";
+import { ClaudeCodeSkillSelectionError, claudeCodeCapabilities, validateClaudeCodeSelection, verifyClaudeCodeSelection } from "./launch-options.js";
 import { resolveClaudeCodePermissions, type ClaudeCodePermissions } from "./permissions.js";
 import { claudeCodeHostToolsSupported } from "./host-tools.js";
 import { requireClaudeCodeAuth } from "./probe.js";
@@ -44,7 +44,8 @@ export interface ClaudeCodeManagedRuntimeOptions {
 const unavailable = () => new Error("Claude Code managed operation unavailable");
 /** Preserve fixed setup errors and explicit pre-dispatch steering refusals; redact everything else. */
 const publicError = (error: unknown) => error instanceof ClaudeCodeAuthRequiredError || error instanceof ClaudeCodeNotInstalledError
-  || error instanceof ClaudeCodeUnsupportedVersionError || error instanceof ClaudeCodeSteeringRejectedError ? error : unavailable();
+  || error instanceof ClaudeCodeUnsupportedVersionError || error instanceof ClaudeCodeSkillSelectionError
+  || error instanceof ClaudeCodeSteeringRejectedError ? error : unavailable();
 
 /** Durable controller. Native owns its loop/tools/auth and (unless isolated) its configuration. Forced recovery is explicit
  * (forceStopManaged/destroy) and absence-proven; no transcript repair, input replay or durable turn ledger. */
@@ -153,6 +154,7 @@ export class ClaudeCodeManagedRuntime implements AgentRuntime {
       // Auth preflight: a short-lived query that sends no prompt. Unauthenticated throws the specific error
       // BEFORE any manifest or worker exists.
       const probe = await requireClaudeCodeAuth({ cwd, executable: this.nativeOptions.executable, env: claudeCodeNativeEnvironment(this.nativeOptions.env),
+        verifySelectedSkills: Boolean(config.skillIds?.length),
         startupTimeoutMs: this.nativeOptions.startupTimeoutMs, shutdownTimeoutMs: this.nativeOptions.shutdownTimeoutMs, isolate: this.options.isolateConfiguration });
       if (config.hostTools?.length && !claudeCodeHostToolsSupported(probe.version)) throw new ClaudeCodeUnsupportedVersionError();
       // Unsupported model/effort/skills are refused, never silently replaced, and before any manifest exists.

@@ -16,7 +16,7 @@ import {
 import { CLAUDE_HOST_TOOL_MAX_CALL_MS, ClaudeCodeHostTools, claudeCodeHostToolsSupported } from "./host-tools.js";
 import { Queue } from "./queue.js";
 import { ClaudeCodeSteeringRejectedError, ClaudeTurnGuidance } from "./turn-steering.js";
-import { claudeCodeCapabilities, claudeCodeDiscovery, claudeCodeExpectedModels, claudeCodeSelectionOptions, claudeCodeSkillOptions, claudeCodeSupportsImages,
+import { ClaudeCodeSkillSelectionError, claudeCodeCapabilities, claudeCodeDiscovery, claudeCodeExpectedModels, claudeCodeSelectionOptions, claudeCodeSkillOptions, claudeCodeSupportsImages,
   validateClaudeCodeSelection, verifyClaudeCodeSelection } from "./launch-options.js";
 import { requireClaudeCodeAuth } from "./probe.js";
 import { claudeCodeVersionSupported } from "./native-history.js";
@@ -405,7 +405,11 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
       });
       // Consume independently of event subscribers; their speed cannot stall native work.
       void this.consume(state);
-      const initialized = await deadline(state.query.initializationResult(), this.startupMs, "Claude Code startup timed out");
+      const initialized = await deadline(state.query.initializationResult(), this.startupMs, "Claude Code startup timed out")
+        .catch(error => {
+          if (config.skillIds?.length) throw new ClaudeCodeSkillSelectionError("claude_skill_discovery_failed");
+          throw error;
+        });
       if (state.hostTools && !claudeCodeHostToolsSupported(initialized.claude_code_version)) throw new ClaudeCodeUnsupportedVersionError();
       native?.signal?.throwIfAborted();
       const discovery = claudeCodeDiscovery(initialized);

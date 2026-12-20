@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { query, type ModelInfo, type SDKUserMessage, type SlashCommand } from "@anthropic-ai/claude-agent-sdk";
 import { ClaudeCodeAuthRequiredError, ClaudeCodeNotInstalledError, ClaudeCodeUnsupportedVersionError, claudeCodeAccountStatus, resolveClaudeCodeExecutable } from "./native-config.js";
+import { claudeCodeDiscovery, ClaudeCodeSkillSelectionError, type ClaudeCodeDiscovery } from "./launch-options.js";
 import { claudeCodeVersionSupported } from "./native-history.js";
 
 export interface ClaudeCodeProbeOptions {
@@ -12,18 +13,16 @@ export interface ClaudeCodeProbeOptions {
   env: Record<string, string>;
   /** Restores the isolated (no user/project/local settings, hooks, MCP or plugins) behavior. */
   isolate?: boolean;
+  verifySelectedSkills?: boolean;
   startupTimeoutMs?: number;
   shutdownTimeoutMs?: number;
   signal?: AbortSignal;
 }
-export interface ClaudeCodeProbe {
+export interface ClaudeCodeProbe extends ClaudeCodeDiscovery {
   version?: string;
   authenticated: boolean;
   /** Label only (subscription/provider kind); never an account identifier. */
   accountType?: string;
-  models: ModelInfo[];
-  /** User/project/plugin-defined commands, i.e. skills. Claude Code's own builtin commands are excluded. */
-  skills: SlashCommand[];
 }
 export type { ModelInfo, SlashCommand };
 
@@ -79,8 +78,7 @@ export async function probeClaudeCode(options: ClaudeCodeProbeOptions): Promise<
     result = {
       authenticated: status.authenticated, ...(status.accountType ? { accountType: status.accountType } : {}),
       ...(typeof init.claude_code_version === "string" ? { version: init.claude_code_version } : {}),
-      models: Array.isArray(init.models) ? init.models : [],
-      skills: Array.isArray(init.commands) ? init.commands.filter(command => command && command.builtin !== true) : [],
+      ...claudeCodeDiscovery(init),
     };
   } catch (error) { failure = error; }
   finally { options.signal?.removeEventListener("abort", cancel); }
@@ -90,7 +88,10 @@ export async function probeClaudeCode(options: ClaudeCodeProbeOptions): Promise<
     catch (error) { throw new Error("Claude Code probe shutdown is unconfirmed", { cause: failure ?? error }); }
   }
   if (missing) throw new ClaudeCodeNotInstalledError();
-  if (failure) throw failure;
+  if (failure) {
+    if (options.verifySelectedSkills && !options.signal?.aborted) throw new ClaudeCodeSkillSelectionError("claude_skill_discovery_failed");
+    throw failure;
+  }
   return result!;
 }
 

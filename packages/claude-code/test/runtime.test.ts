@@ -307,11 +307,17 @@ test("model, reasoning and skills are validated against discovery and passed to 
   await runtime.stop(plain.id);
 });
 
+test("stale saved skills fail startup without exposing the selection", async t => {
+  const { dir, runtime } = await selection(t);
+  await assert.rejects(runtime.start({ cwd: dir, skillIds: ["review", ...Array.from({ length: 16 }, (_, i) => `private-${i}`)] }),
+    { name: "ClaudeCodeSkillSelectionError", code: "claude_skills_unavailable", message: /selected skills/ });
+});
+
 test("unsupported selections are refused after discovery with the engine confirmed gone and no session created", async t => {
   const { dir, runtime, pid } = await selection(t);
   for (const config of [{ model: { provider: "anthropic", id: "nonexistent" } }, { reasoningLevel: "xhigh" as const },
     { reasoningLevel: "minimal" as const }, { model: { provider: "anthropic", id: "haiku" }, reasoningLevel: "low" as const }, { skillIds: ["compact"] }, { skillIds: ["missing"] }]) {
-    await assert.rejects(runtime.start(config), /Unsupported|Unknown/);
+    await assert.rejects(runtime.start(config), /Unsupported|selected skills/);
     const started = Number(await readFile(pid, "utf8")); assert.throws(() => process.kill(started, 0), { code: "ESRCH" });
   }
   await assert.rejects(runtime.start({ model: { provider: "openai", id: "gpt" }, cwd: dir }), /Unsupported/);

@@ -1,12 +1,21 @@
 import type { ModelInfo, Options, SlashCommand } from "@anthropic-ai/claude-agent-sdk";
-import type { AgentReasoningLevel, AgentStartConfig, RuntimeLaunchCapabilities } from "@minu/runtime-core";
+import type { AgentReasoningLevel, AgentStartConfig, AgentTurn, RuntimeLaunchCapabilities } from "@minu/runtime-core";
 
 const PROVIDER = "anthropic";
 const EFFORT = ["low", "medium", "high", "xhigh", "max"] as const;
 type Effort = typeof EFFORT[number];
 
 /** What the native engine reported at initialization (never user-supplied). */
-export interface ClaudeCodeDiscovery { models: ModelInfo[]; skills: SlashCommand[] }
+export interface ClaudeCodeDiscovery { models: ModelInfo[]; skills: SlashCommand[]; skillDiscoveryFailed?: boolean }
+
+export class ClaudeCodeSkillSelectionError extends Error {
+  constructor(readonly code: NonNullable<AgentTurn["failureCode"]>) {
+    super(code === "claude_skills_unavailable"
+      ? "Claude Code did not report one or more selected skills. Review Skills before starting a new session."
+      : "Claude Code skill discovery failed. Retry discovery before starting a new session.");
+    this.name = "ClaudeCodeSkillSelectionError";
+  }
+}
 
 function find(models: ModelInfo[], id: string): ModelInfo | undefined {
   return models.find(model => model.value === id || model.resolvedModel === id);
@@ -19,6 +28,7 @@ function efforts(model: ModelInfo | undefined): Effort[] {
 
 /** Pure projection of discovery into the shared capabilities shape. Ids and names only: no credentials or accounts. */
 export function claudeCodeCapabilities(discovery: ClaudeCodeDiscovery): RuntimeLaunchCapabilities {
+  if (discovery.skillDiscoveryFailed) throw new ClaudeCodeSkillSelectionError("claude_skill_discovery_failed");
   const levels = new Set<AgentReasoningLevel>(["off"]);
   for (const model of discovery.models) for (const level of efforts(model)) levels.add(level);
   const fallback = defaultRow(discovery.models);
@@ -65,9 +75,10 @@ export function verifyClaudeCodeSelection(config: AgentStartConfig, discovery: C
   if (config.model && !row) throw new Error("Unsupported Claude Code model selection");
   const level = config.reasoningLevel;
   if (level !== undefined && level !== "off" && !efforts(row).includes(level as Effort)) throw new Error("Unsupported Claude Code reasoning level");
-  if (config.skillIds) {
+  if (config.skillIds?.length) {
+    if (discovery.skillDiscoveryFailed) throw new ClaudeCodeSkillSelectionError("claude_skill_discovery_failed");
     const known = new Set(discovery.skills.map(skill => skill.name));
-    if (config.skillIds.some(id => !known.has(id))) throw new Error("Unknown Claude Code skill");
+    if (config.skillIds.some(id => !known.has(id))) throw new ClaudeCodeSkillSelectionError("claude_skills_unavailable");
   }
 }
 
@@ -79,8 +90,11 @@ export function claudeCodeSupportsImages(config: AgentStartConfig, discovery: Cl
 
 /** From the initialize answer. Skills are the non-builtin commands (user/project/plugin/MCP defined). */
 export function claudeCodeDiscovery(init: { models?: ModelInfo[]; commands?: SlashCommand[] }): ClaudeCodeDiscovery {
-  return { models: Array.isArray(init.models) ? init.models : [],
-    skills: Array.isArray(init.commands) ? init.commands.filter(command => command && command.builtin !== true) : [] };
+  const models = Array.isArray(init.models) ? init.models : [];
+  if (!Array.isArray(init.commands) || init.commands.some(command => !command || typeof command.name !== "string" || !command.name.trim())) {
+    return { models, skills: [], skillDiscoveryFailed: true };
+  }
+  return { models, skills: init.commands.filter(command => command.builtin !== true) };
 }
 
 /** Model ids the engine may report in system/init for a requested selection, or undefined when it cannot be checked (an alias
