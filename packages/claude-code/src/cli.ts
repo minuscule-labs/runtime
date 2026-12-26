@@ -44,7 +44,7 @@ export async function runClaudeCodeCli(args = process.argv.slice(2)): Promise<vo
       print(turn); if (turn.status !== "completed") process.exitCode = 1; break;
     }
     case "interrupt": await runtime.interrupt(id); print({ acknowledged: true }); break;
-    case "stop": await runtime.suspend(id, ownerId); print({ suspended: true }); break;
+    case "stop": await runtime.stop(id); print({ suspended: true }); break;
     case "resume": print(await runtime.resume(id, ownerId, { allowStopped: true })); break;
     case "events": case "activity": {
       const abort = new AbortController(), cancel = () => abort.abort();

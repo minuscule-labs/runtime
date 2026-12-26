@@ -64,7 +64,7 @@ for (const [name, mode] of [["readOnly", "default"], ["edits", "acceptEdits"], [
   });
 }
 
-test("managed: the policy is stored in a v5 manifest, resume keeps it, and old manifests read as readOnly", async t => {
+test("managed: the policy is stored in a v6 manifest, resume keeps it, and old manifests read as readOnly", async t => {
   const f = await native(t), state = join(f.root, "managed"), store = new ClaudeCodeManagedStore(state);
   const options = { ownerId: "owner", storeRoot: state, nativeConfigRoot: f.config, timeoutMs: 4_000,
     workerExecutable: fileURLToPath(new URL("./fixtures/worker-entry.js", import.meta.url)),
@@ -72,7 +72,7 @@ test("managed: the policy is stored in a v5 manifest, resume keeps it, and old m
   const full = new ClaudeCodeManagedRuntime({ ...options, permissions: "full" });
   const session = await full.startManaged({ cwd: f.cwd }, "owner");
   const stored = (await store.read(session.id, "owner"))!;
-  assert.equal(stored.version, 5); assert.equal(stored.policy.permissions, "full"); assert.equal(stored.policy.permissionMode, "bypassPermissions");
+  assert.equal(stored.version, 6); assert.equal(stored.policy.permissions, "full"); assert.equal(stored.policy.permissionMode, "bypassPermissions");
   assert.equal(stored.policy.configuration, "native"); assert.equal(stored.policy.tools, null);
   await full.send(session.id, "first"); await full.stop(session.id);
   // A controller configured differently still resumes with the STORED policy (changing it needs a new session).
