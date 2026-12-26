@@ -68,18 +68,40 @@ export function claudeCodeSkillOptions(config: AgentStartConfig): Pick<Options, 
   return config.skillIds === undefined ? {} : { skills: [...config.skillIds] };
 }
 
-/** Checks the selections against what THIS engine reports. Never downgrades silently: anything unsupported throws. */
+/** The SDK accepts canonical names OR a colon-delimited suffix. Never send an
+ * ambiguous filter when the SDK would also enable an unselected plugin skill. */
+export function claudeCodeSkillFilter(ids: string[], discovery: ClaudeCodeDiscovery): string[] {
+  if (!ids.length) return [];
+  if (discovery.skillDiscoveryFailed) throw new ClaudeCodeSkillSelectionError("claude_skill_discovery_failed");
+  const known = new Set(discovery.skills.map(skill => skill.name));
+  const unselected = [...known].filter(name => !ids.includes(name));
+  return ids.filter(id => known.has(id) && !unselected.some(name => name.endsWith(`:${id}`)));
+}
+
+/** The SDK filter is fixed at launch. If the catalog changed underneath it,
+ * verify every native match before reporting a complete profile or sending input. */
+export function observedClaudeCodeSkills(selected: string[] | undefined, filter: string[] | undefined,
+  discovery: ClaudeCodeDiscovery): string[] | undefined {
+  if (selected === undefined) return discovery.skillDiscoveryFailed ? undefined : discovery.skills.map(skill => skill.name);
+  if (!selected.length) return [];
+  if (!filter || discovery.skillDiscoveryFailed) throw new ClaudeCodeSkillSelectionError("claude_skill_discovery_failed");
+  const matched = new Set<string>();
+  for (const { name } of discovery.skills) {
+    if (!filter.some(id => name === id || name.endsWith(`:${id}`))) continue;
+    if (!selected.includes(name)) throw new ClaudeCodeSkillSelectionError("claude_skill_discovery_failed");
+    matched.add(name);
+  }
+  return selected.filter(id => matched.has(id));
+}
+
+/** Unsupported models and effort levels still fail rather than silently falling back. */
 export function verifyClaudeCodeSelection(config: AgentStartConfig, discovery: ClaudeCodeDiscovery): void {
   validateClaudeCodeSelection(config);
   const row = config.model ? find(discovery.models, config.model.id) : defaultRow(discovery.models);
   if (config.model && !row) throw new Error("Unsupported Claude Code model selection");
   const level = config.reasoningLevel;
   if (level !== undefined && level !== "off" && !efforts(row).includes(level as Effort)) throw new Error("Unsupported Claude Code reasoning level");
-  if (config.skillIds?.length) {
-    if (discovery.skillDiscoveryFailed) throw new ClaudeCodeSkillSelectionError("claude_skill_discovery_failed");
-    const known = new Set(discovery.skills.map(skill => skill.name));
-    if (config.skillIds.some(id => !known.has(id))) throw new ClaudeCodeSkillSelectionError("claude_skills_unavailable");
-  }
+  if (config.skillIds?.length && discovery.skillDiscoveryFailed) throw new ClaudeCodeSkillSelectionError("claude_skill_discovery_failed");
 }
 
 /** Vision support of the selected (or default) model. The engine reports no per-model flag; every Claude model it lists

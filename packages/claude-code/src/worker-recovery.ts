@@ -27,7 +27,7 @@ export async function recoverClaudeCodeWorker(store: ClaudeCodeManagedStore, id:
       let m = await store.read(id, ownerId);
       if (!m) return "missing";
       // A never-started/stopped slot needs no fence for destroy; every occupied slot is fenced before any stop attempt.
-      if (!m.requiresExplicitResume && !(options.remove && m.worker.state === "none")) {
+      if (m.idleSuspension || (!m.requiresExplicitResume && !(options.remove && m.worker.state === "none"))) {
         m = await lease.update(m.revision, { requiresExplicitResume: true });
       }
       const worker = m.worker;

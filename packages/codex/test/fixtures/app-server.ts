@@ -84,7 +84,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         : [...(existsSync(join(process.cwd(), "plugin-updating")) ? [plugin("0.9.0")] : []), plugin(version), plugin(version, "pdf:fill"), { name: "alpha", pluginId: null, description: "Fixture", enabled: true, path: `${process.cwd()}/private-skills/alpha/SKILL.md` }];
       return result({ data: [{ cwd: process.cwd(), errors: [], skills }] });
     }
-    result({ data: [{ cwd: process.cwd(), errors: [], skills: (scenario === "late-skills" ? (skillReads < 3 ? ["alpha"] : ["alpha", "late:late"]) : scenario === "growing-skills" ? Array.from({ length: skillReads }, (_, i) => `skill-${i}`) : scenario === "plugin-skills" ? ["alpha", "pdf:pdf"] : scenario === "malformed-skill" ? ["alpha", "a:b:c"] : ["alpha", "beta"]).map(name => ({ name, description: `Fixture ${name}`, enabled: true,
+    result({ data: [{ cwd: process.cwd(), errors: [], skills: (scenario === "late-skills" ? (skillReads < 3 ? ["alpha"] : ["alpha", "late:late"]) : scenario === "growing-skills" ? Array.from({ length: skillReads }, (_, i) => `skill-${i}`) : scenario === "plugin-skills" ? ["alpha", "pdf:pdf"] : scenario === "malformed-skill" ? ["alpha", "a:b:c"] : existsSync(join(process.cwd(), "beta-unavailable")) ? ["alpha"] : ["alpha", "beta"]).map(name => ({ name, description: `Fixture ${name}`, enabled: true,
       path: `${process.cwd()}/private-skills/${name}/SKILL.md` })) }] });
   } else if (method === "account/read") {
     if (scenario === "account-unsupported") emit({ id, error: { code: -32601, message: "unknown method /private/path" } });

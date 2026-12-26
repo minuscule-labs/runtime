@@ -85,7 +85,8 @@ test("plugin skill identities survive a plugin update, and earlier path identiti
   assert.deepEqual(after.skills, before.skills); assert.equal(new Set(after.skills.map(s => s.id)).size, 3);
   await f.remember(await f.runtime.start({ cwd: f.cwd, skillIds: [before.skills[0].id] }));
   assert.deepEqual(await enabled(), [true, false, false]);
-  await assert.rejects(f.runtime.start({ cwd: f.cwd, skillIds: [pathId("plugins/pdf/1.0.0/pdf/SKILL.md")] }), /Selected native skill is unavailable/);
+  await f.remember(await f.runtime.start({ cwd: f.cwd, skillIds: [pathId("plugins/pdf/1.0.0/pdf/SKILL.md")] }));
+  assert.deepEqual(await enabled(), [false, false, false], "a stale path does not grant the new plugin version");
 });
 
 test("plugin versions listed together are one skill, selected and deselected as one", async t => {
@@ -131,6 +132,24 @@ for (const scenario of ["custom-provider", "account-unsupported"]) test(`${scena
   const f = await fixture(t, scenario);
   assert.equal((await f.runtime.capabilities({ cwd: f.cwd })).defaultModel?.id, "gpt-test");
   await f.remember(await f.runtime.start({ cwd: f.cwd }));
+});
+
+test("managed Codex re-resolves a saved selection on resume without replay or grant expansion", { skip: process.platform !== "darwin", timeout: 15000 }, async t => {
+  const f = await fixture(t, "lifecycle");
+  const id = `codex-skill-${createHash("sha256").update(join(f.cwd, "private-skills/beta/SKILL.md")).digest("hex")}`;
+  await writeFile(join(f.cwd, "beta-unavailable"), "");
+  const s = await f.remember(await f.runtime.startManaged({ cwd: f.cwd, skillIds: [id] }, "owner"));
+  await f.runtime.send(s.id, "one");
+  await f.runtime.suspend(s.id, s.ownerId);
+  await rm(join(f.cwd, "beta-unavailable"));
+  const next = new CodexAgentRuntime(f.options);
+  await f.remember(await next.resume(s.id, s.ownerId), next);
+  const calls = await f.calls();
+  const launches = calls.filter(c => (c.method === "thread/start" && !c.params.ephemeral) || c.method === "thread/resume");
+  assert.deepEqual(launches.map(c => c.params.config.skills.config.map((s: any) => s.enabled)), [[false], [false, true]]);
+  assert.deepEqual((await f.store.read(s.id, s.ownerId))?.launchConfig.skillIds, [id]);
+  assert.equal(calls.filter(c => c.method === "turn/start").length, 1);
+  await next.destroy(s.id, s.ownerId);
 });
 
 test("malformed qualified skill names keep discovery unavailable", async t => {
@@ -221,9 +240,15 @@ test("discovery provider privacy filtering is separate from explicit selection",
   assert.equal((await f.calls()).filter(call => call.method === "thread/start").length, 1);
 });
 
-test("unknown skill and unsupported model reasoning fail before user input", async t => {
+test("stale skills do not grant other skills or block startup; unsupported model reasoning still fails", async t => {
   const f = await fixture(t);
-  await assert.rejects(f.runtime.start({ cwd: f.cwd, skillIds: [`codex-skill-${"a".repeat(64)}`] }));
+  const caps = await f.runtime.capabilities({ cwd: f.cwd });
+  const stale = `codex-skill-${"a".repeat(64)}`;
+  for (const skillIds of [[stale], [stale, caps.skills[1].id]]) {
+    await f.remember(await f.runtime.start({ cwd: f.cwd, skillIds }));
+    const start = (await f.calls()).filter(call => call.method === "thread/start").at(-1);
+    assert.deepEqual(start.params.config.skills.config.map((s: any) => s.enabled), [false, skillIds.length === 2]);
+  }
   await assert.rejects(f.runtime.start({ cwd: f.cwd, model: { provider: "openai", id: "text-model" }, reasoningLevel: "high" }));
   const session = await f.remember(await f.runtime.start({ cwd: f.cwd, reasoningLevel: "max" })); assert.equal(await f.runtime.status(session.id), "idle");
   assert.equal((await f.calls()).some(c => c.method === "turn/start"), false);

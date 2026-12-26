@@ -44,6 +44,9 @@ lines.on("line", (line) => {
   }
   if (message.type === "control_request") {
     const request = message.request;
+    if (!probe && request.subtype === "initialize" && process.env.MINU_CLAUDE_FIXTURE_SKILL_LOG) {
+      appendFileSync(process.env.MINU_CLAUDE_FIXTURE_SKILL_LOG, JSON.stringify({ skills: request.skills }) + "\n");
+    }
     if (request.subtype === "initialize" && mode === "startup-hang") return;
     if (request.subtype === "initialize" && mode === "startup-exit") process.exit(2);
     if (request.subtype === "interrupt" && mode === "interrupt-hang") return;
@@ -88,6 +91,11 @@ lines.on("line", (line) => {
     permissionMode: moved && mode === "changed-workspace-permissions" ? "bypassPermissions" : flag("--permission-mode") ?? "default",
     cwd: moved && mode === "changed-workspace-relative" ? "relative" : mode === "wrong-workspace-init" || moved ? "/" : process.cwd(),
     model: initModel(), claude_code_version: moved && mode === "changed-workspace-version" ? "3.0.0" : process.env.MINU_CLAUDE_FIXTURE_VERSION ?? "2.1.321" });
+  if (input === "plugin-collision") {
+    output({ ...base(), type: "system", subtype: "commands_changed", commands: [{ name: "plugin:review" }] });
+    result("unexpected success");
+    return;
+  }
   if (input === "hold") return;
   if (input === "wait-steer") { current.waitSteer = true; return; }
   if (input === "crash") process.exit(3);

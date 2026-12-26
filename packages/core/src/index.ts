@@ -56,7 +56,7 @@ export interface AgentStartConfig {
   /** Select an adapter-supported reasoning level for the new session. */
   reasoningLevel?: AgentReasoningLevel;
   /** Restrict the session to these adapter-discovered skills. Omit to preserve harness defaults.
-   * An id the adapter no longer discovers is left out or refused; it never enables anything else. */
+   * A missing id is skipped, never replaced with another skill or a fallback to defaults. */
   skillIds?: string[];
   /** Bounded data-only declarations for native host callbacks in owned managed sessions. */
   hostTools?: RuntimeHostToolDefinition[];
@@ -151,13 +151,28 @@ export interface RuntimeSessionCapabilities {
   exactTurnSteering?: boolean;
 }
 
+/** Private host lifecycle evidence, never model input or presentation metadata. */
+export interface ManagedSessionSuspendReceipt {
+  sessionId: string;
+  ownerId: string;
+  generation: string;
+  receiptId: string;
+}
+
 export interface AgentRuntime {
+  /** Optional bounded acknowledgement allowances, including lazy startup/cleanup.
+   * Not execution deadlines or permission to retry an uncertain operation. */
+  readonly operationTimeouts?: { startTurnMs?: number; resumeMs?: number };
   /** Launch and own a new agent process. */
   start(config?: AgentStartConfig): Promise<AgentSession>;
   /** Start an owned, persistent session with a stable Runtime ID scoped to ownerId. */
   startManaged?(config: AgentStartConfig, ownerId: string): Promise<ManagedAgentSession>;
-  /** Stop its worker while preserving owner-scoped resume material. */
-  suspend?(managedSessionId: string, ownerId: string): Promise<void>;
+  /** Stop its worker while preserving resume material. An optional receipt is
+   * returned only after confirmed completion; retirement/task closure discard it. */
+  suspend?(managedSessionId: string, ownerId: string): Promise<void | ManagedSessionSuspendReceipt>;
+  /** Optional two-phase capability. Only intentional idle sleep may acknowledge
+   * a successfully returned receipt and enable automatic cold resume. */
+  confirmIdleSuspend?(managedSessionId: string, ownerId: string, receipt: ManagedSessionSuspendReceipt): Promise<void>;
   /** Explicit recovery: terminate the exact owner's worker, even if busy, and confirm exit.
    * Preserves resume material; never resumes or replaces the session. */
   forceStopManaged?(managedSessionId: string, ownerId: string): Promise<void>;

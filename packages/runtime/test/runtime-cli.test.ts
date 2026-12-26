@@ -194,9 +194,10 @@ test("Claude Code runs through the shared CLI like Codex: owner-scoped managed s
   // Another owner sees nothing and cannot touch it.
   assert.equal(await run(["--adapter","claude-code","--owner","other-owner","--managed-root",root,"--executable",claudeFixture("persistent-native.js"),"sessions"]),"");
   assert.match(await run(["--adapter","claude-code","--owner","other-owner","--managed-root",root,"--executable",claudeFixture("persistent-native.js"),"suspend",reference],false),/unavailable/);
-  // Suspend, then an explicit resume; a plain status/send never relaunches a stopped session.
+  // Manual suspension never acknowledges an automatic idle grant. Explicit
+  // resume still works; status/send cannot infer permission from physical exit.
   await run([...scoped,"suspend",reference]);
-  assert.match(await run([...scoped,"sessions"]),new RegExp(`${reference}\\tsuspended\\towned`));
+  assert.match(await run([...scoped,"sessions"]),new RegExp(`${reference}\\tunavailable\\towned`));
   await run([...scoped,"send",reference,"must not relaunch"],false);
   assert.match(await run([...scoped,"resume",reference]),/^claude-code:/);
   assert.match(await run([...scoped,"send",reference,"after","resume"]),/turn completed/);

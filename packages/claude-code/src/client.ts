@@ -10,15 +10,16 @@ import {
 import {
   hostToolDefinitions, hostToolTarget, type HostToolExecution, type RuntimeHostToolTarget, runtimeInput, type AgentReasoningLevel, type AgentEvent, type AgentRuntime, type AgentSession, type AgentStartConfig,
   type AgentStatus, type AgentTurn, type ManagedAgentSession, type ManagedSessionSummary, type RuntimeActivityEvent, type RuntimeActivityPhase,
-  type RuntimeActivityOptions, type RuntimeImageContent, type RuntimeMessage,
+  type RuntimeActivityOptions, type RuntimeImageContent, type RuntimeMessage, type ManagedSessionSuspendReceipt,
   type RuntimeIntegrationSnapshot, type RuntimeLaunchCapabilities, type RuntimeSessionCapabilities, type RuntimeSessionEvents, type RuntimeSessionProfile,
 } from "@minu/runtime-core";
 import { CLAUDE_HOST_TOOL_MAX_CALL_MS, ClaudeCodeHostTools, claudeCodeHostToolsSupported } from "./host-tools.js";
 import { Queue } from "./queue.js";
 import { ClaudeCodeSteeringRejectedError, ClaudeTurnGuidance } from "./turn-steering.js";
-import { ClaudeCodeSkillSelectionError, claudeCodeCapabilities, claudeCodeDiscovery, claudeCodeExpectedModels, claudeCodeSelectionOptions, claudeCodeSkillOptions, claudeCodeSupportsImages,
+import { claudeCodeSkillFilter, observedClaudeCodeSkills, ClaudeCodeSkillSelectionError, claudeCodeCapabilities, claudeCodeDiscovery, claudeCodeExpectedModels, claudeCodeSelectionOptions, claudeCodeSkillOptions, claudeCodeSupportsImages,
   validateClaudeCodeSelection, verifyClaudeCodeSelection } from "./launch-options.js";
-import { requireClaudeCodeAuth } from "./probe.js";
+import { probeClaudeCode, requireClaudeCodeAuth } from "./probe.js";
+import { claudeCodeStartupAllowances } from "./startup-budget.js";
 import { claudeCodeVersionSupported } from "./native-history.js";
 import { claudeCodePermissionOptions, resolveClaudeCodePermissions, type ClaudeCodePermissionPolicy, type ClaudeCodePermissions } from "./permissions.js";
 import { claudeCodeNativeEnvironment, resolveClaudeCodeConfigRoot, resolveClaudeCodeExecutable, ClaudeCodeUnsupportedVersionError } from "./native-config.js";
@@ -166,6 +167,7 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
   private managedOwners = new Map<string, string>();
   private starting = new Set<string>();
   private options: ClaudeCodeRuntimeOptions;
+  get operationTimeouts() { return claudeCodeStartupAllowances(this.options); }
   private startupMs: number;
   private controlMs: number;
   private shutdownMs: number;
@@ -233,7 +235,10 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
   async inspectSessionIntegrations(id: string, ownerId: string, options?: { signal?: AbortSignal }): Promise<RuntimeIntegrationSnapshot | undefined> {
     return (await this.manager(ownerId)).inspectSessionIntegrations(id, ownerId, options);
   }
-  async suspend(managedSessionId: string, ownerId: string): Promise<void> { await (await this.manager(ownerId)).suspend(managedSessionId, ownerId); }
+  async suspend(managedSessionId: string, ownerId: string): Promise<void | ManagedSessionSuspendReceipt> { return (await this.manager(ownerId)).suspend(managedSessionId, ownerId); }
+  async confirmIdleSuspend(managedSessionId: string, ownerId: string, receipt: ManagedSessionSuspendReceipt): Promise<void> {
+    await (await this.manager(ownerId)).confirmIdleSuspend(managedSessionId, ownerId, receipt);
+  }
   async forceStopManaged(managedSessionId: string, ownerId: string): Promise<void> { await (await this.manager(ownerId)).forceStopManaged(managedSessionId, ownerId); }
   async destroy(managedSessionId: string, ownerId: string): Promise<void> {
     await (await this.manager(ownerId)).destroy(managedSessionId, ownerId); this.managedOwners.delete(managedSessionId);
@@ -279,6 +284,7 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
     }
     // No silent model/effort fallback: unsupported selections are refused (shape here, support after initialization).
     validateClaudeCodeSelection(config);
+    if (config.skillIds) config.skillIds = [...config.skillIds];
     const cwd = await realpath(config.cwd ?? process.cwd());
     if (!(await stat(cwd)).isDirectory()) throw new Error("Workspace must be a directory");
     let history: RuntimeMessage[] = [];
@@ -347,10 +353,33 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
       guidance: new ClaudeTurnGuidance(),
     };
     const canceled = () => state.abort.abort(native?.signal?.reason);
+    const startupEnd = performance.now() + this.startupMs;
+    const startupTimer = setTimeout(() => state.abort.abort(new Error("Claude Code startup timed out")), this.startupMs);
+    const remainingStartup = () => {
+      state.abort.signal.throwIfAborted();
+      const remaining = Math.ceil(startupEnd - performance.now());
+      if (remaining <= 0) {
+        state.abort.abort(new Error("Claude Code startup timed out"));
+        state.abort.signal.throwIfAborted();
+      }
+      return remaining;
+    };
     try {
       if (config.hostTools?.length) state.hostTools = new ClaudeCodeHostTools(config.hostTools, state.nativeId);
       native?.signal?.addEventListener("abort", canceled, { once: true });
       native?.signal?.throwIfAborted();
+      // The SDK accepts a name filter before initialization and can match plugin suffixes.
+      // Resolve exact IDs for this open (including resume), never rewriting the manifest.
+      let skillIds = config.skillIds;
+      if (skillIds?.length) {
+        const catalog = await probeClaudeCode({ cwd, executable,
+          env: Object.fromEntries(Object.entries(launchEnv ?? process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)),
+          isolate: this.options.isolateConfiguration, signal: state.abort.signal, verifySelectedSkills: true,
+          startupTimeoutMs: remainingStartup(), shutdownTimeoutMs: this.shutdownMs });
+        remainingStartup();
+        skillIds = claudeCodeSkillFilter(skillIds, catalog);
+      }
+      remainingStartup();
       state.query = query({
         prompt: this.prompts(state),
         options: {
@@ -361,7 +390,7 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
             type: "preset", preset: "claude_code", append: config.appendSystemPrompt,
           },
           ...claudeCodePermissionOptions(policy, this.options.tools),
-          ...claudeCodeSelectionOptions(config), ...claudeCodeSkillOptions(config),
+          ...claudeCodeSelectionOptions(config), ...claudeCodeSkillOptions({ skillIds }),
           // bypassPermissions auto-approves before the callback is consulted (the SDK warns), so none is registered.
           ...(policy.permissionMode === "bypassPermissions" ? {}
             : { canUseTool: (name: string, input: Record<string, unknown>, options: Parameters<CanUseTool>[2]) => this.permissionDecision(state, name, input, options) }),
@@ -404,8 +433,8 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
         },
       });
       // Consume independently of event subscribers; their speed cannot stall native work.
-      void this.consume(state);
-      const initialized = await deadline(state.query.initializationResult(), this.startupMs, "Claude Code startup timed out")
+      void this.consume(state, config.skillIds, skillIds);
+      const initialized = await deadline(state.query.initializationResult(), remainingStartup(), "Claude Code startup timed out")
         .catch(error => {
           if (config.skillIds?.length) throw new ClaudeCodeSkillSelectionError("claude_skill_discovery_failed");
           throw error;
@@ -414,14 +443,17 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
       native?.signal?.throwIfAborted();
       const discovery = claudeCodeDiscovery(initialized);
       verifyClaudeCodeSelection(config, discovery);
+      const initialSkills = observedClaudeCodeSkills(config.skillIds, skillIds, discovery);
+      // A commands_changed push may already have superseded the initialization snapshot.
+      state.observed.skills ??= initialSkills;
       state.images = claudeCodeSupportsImages(config, discovery);
       state.expectedModels = claudeCodeExpectedModels(config, discovery);
-      state.observed.skills = config.skillIds ? [...config.skillIds] : discovery.skills.map(skill => skill.name);
       if (config.reasoningLevel) state.observed.reasoning = config.reasoningLevel; // Verified against the engine at launch.
       if (native && !claudeCodeVersionSupported(initialized.claude_code_version)) throw new ClaudeCodeUnsupportedVersionError();
       if (native?.engineVersion && String(initialized.claude_code_version).split(".")[0] !== native.engineVersion.split(".")[0]) {
         throw new Error("Persistent Claude Code engine major version changed");
       }
+      remainingStartup();
       if (state.status === "offline") throw new Error("Claude Code exited during startup");
       this.sessions.set(id, state);
       return { ...state.session };
@@ -432,6 +464,7 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
       catch { throw new Error("Claude Code startup failed; process shutdown is unconfirmed", { cause: failure }); }
       throw failure;
     } finally {
+      clearTimeout(startupTimer);
       this.starting.delete(id);
       native?.signal?.removeEventListener("abort", canceled);
     }
@@ -722,7 +755,7 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
   }
 
   async stop(sessionId: string): Promise<void> {
-    { const m = this.owned(sessionId); if (m) return m.suspend(sessionId, this.managedOwners.get(sessionId)!); }
+    { const m = this.owned(sessionId); if (m) return m.stop(sessionId); }
     const state = this.get(sessionId);
     this.offline(state, "Claude Code session stopped", true);
     await this.shutdown(state);
@@ -749,13 +782,19 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
     return state;
   }
 
-  private async consume(state: SessionState): Promise<void> {
+  private async consume(state: SessionState, selected: string[] | undefined, filter: string[] | undefined): Promise<void> {
     let initialized = false;
     try {
       for await (const message of state.query!) {
         if (state.status === "offline") break;
         if ("session_id" in message && message.session_id && message.session_id !== state.nativeId) {
           throw new Error("Claude Code session identity mismatch");
+        }
+        if (message.type === "system" && message.subtype === "commands_changed") {
+          // A newly ambiguous SDK filter cannot be narrowed in-place. Discard stale
+          // verification and take the session offline rather than allow another turn.
+          state.observed.skills = undefined;
+          state.observed.skills = observedClaudeCodeSkills(selected, filter, claudeCodeDiscovery(message));
         }
         if (state.persistent && message.type === "system" && message.subtype === "init"
           && ((!initialized && message.cwd !== state.session.cwd)

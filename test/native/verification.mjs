@@ -63,7 +63,10 @@ export async function verifyHistory({ profile, workspace, selection, save, repor
     const before = await observe("active");
     await step("first_suspend");
     await runtime.suspend(id, owner);
-    assert.equal((await runtime.getManagedSession(id, owner))?.state, "suspended");
+    // Verification uses explicit resume, not idle-policy confirmation. Receipt-
+    // capable adapters must retain their unconfirmed automatic-admission state.
+    assert.equal((await runtime.getManagedSession(id, owner))?.state,
+      runtime.confirmIdleSuspend ? "unavailable" : "suspended");
     const suspended = await observe("suspended");
     assert.equal(suspended.identity, before.identity, "Suspension must retain native identity");
     await profile.assertStopped(before);
@@ -90,7 +93,8 @@ export async function verifyHistory({ profile, workspace, selection, save, repor
     report.checks.nativeHistoryRecall = true;
     await step("second_suspend");
     await runtime.suspend(id, owner);
-    assert.equal((await runtime.getManagedSession(id, owner))?.state, "suspended");
+    assert.equal((await runtime.getManagedSession(id, owner))?.state,
+      runtime.confirmIdleSuspend ? "unavailable" : "suspended");
     const final = await observe("suspended");
     assert.equal(final.identity, before.identity, "The second suspension must retain native identity");
     await profile.assertStopped(resumed);

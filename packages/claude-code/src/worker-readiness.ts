@@ -24,7 +24,7 @@ export interface ClaudeCodeWorkerReadinessOptions {
  * needs that same lease). Every later command must re-admit independently. */
 export async function waitForClaudeCodeWorkerReady(options: ClaudeCodeWorkerReadinessOptions): Promise<ClaudeCodeWorkerReadiness> {
   const { store, signal } = options, timeout = options.timeoutMs ?? 5_000;
-  if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 30_000) throw new Error("Invalid Claude Code readiness deadline");
+  if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2_147_483_647) throw new Error("Invalid Claude Code readiness deadline");
   const end = performance.now() + timeout;
   const cancelled = () => { if (signal?.aborted) throw new DOMException("Claude Code readiness check cancelled", "AbortError"); };
   const remaining = () => {
