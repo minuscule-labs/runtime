@@ -1,6 +1,6 @@
 // A stream-json protocol peer for the real SDK. No provider calls or native tools.
 import { createInterface } from "node:readline";
-import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, writeFileSync, existsSync } from "node:fs";
 
 const mode = process.env.MINU_CLAUDE_FIXTURE_MODE;
 // Short-lived probes (auth/capabilities, marked MINU_RUNTIME_PROBE) never receive input: they must not look like a
@@ -44,6 +44,9 @@ lines.on("line", (line) => {
   }
   if (message.type === "control_request") {
     const request = message.request;
+    if (!probe && request.subtype === "initialize" && process.env.MINU_CLAUDE_FIXTURE_SKILL_LOG) {
+      appendFileSync(process.env.MINU_CLAUDE_FIXTURE_SKILL_LOG, JSON.stringify({ skills: request.skills }) + "\n");
+    }
     if (request.subtype === "initialize" && mode === "startup-hang") return;
     if (request.subtype === "initialize" && mode === "startup-exit") process.exit(2);
     if (request.subtype === "interrupt" && mode === "interrupt-hang") return;
@@ -88,6 +91,34 @@ lines.on("line", (line) => {
     permissionMode: moved && mode === "changed-workspace-permissions" ? "bypassPermissions" : flag("--permission-mode") ?? "default",
     cwd: moved && mode === "changed-workspace-relative" ? "relative" : mode === "wrong-workspace-init" || moved ? "/" : process.cwd(),
     model: initModel(), claude_code_version: moved && mode === "changed-workspace-version" ? "3.0.0" : process.env.MINU_CLAUDE_FIXTURE_VERSION ?? "2.1.321" });
+  const authThenNetwork = input.startsWith("auth-then-network-");
+  if (input === "expired-auth" || input === "auth-retry" || authThenNetwork) {
+    output({ ...base(), type: "assistant", error: "authentication_failed", parent_tool_use_id: null,
+      message: { role: "assistant", content: [{ type: "text", text: "PRIVATE_AUTH_DIAGNOSTIC" }] } });
+    if (input === "auth-retry" || authThenNetwork) {
+      const timer = setInterval(() => {
+        if (!existsSync(process.env.MINU_CLAUDE_AUTH_RELEASE!)) return;
+        clearInterval(timer);
+        if (!authThenNetwork) { assistant([{ type: "text", text: "Recovered accepted turn" }]); result("Recovered accepted turn"); return; }
+        if (input.endsWith("-assistant")) output({ ...base(), type: "assistant", error: "server_error", parent_tool_use_id: null,
+          message: { role: "assistant", content: [{ type: "text", text: "PRIVATE_NETWORK_DIAGNOSTIC" }] } });
+        else if (input.endsWith("-retry")) output({ ...base(), type: "system", subtype: "api_retry", error: "server_error",
+          error_status: null, attempt: 1, max_retries: 1, retry_delay_ms: 1 });
+        else assistant([{ type: "text", text: "Intermediate text after authentication recovered" }]);
+        result("", { subtype: "error_during_execution", is_error: true, errors: ["ECONNRESET PRIVATE_NETWORK_DIAGNOSTIC"] });
+      }, 5);
+    } else result("", { subtype: "error_during_execution", is_error: true, errors: ["401 expired PRIVATE_AUTH_DIAGNOSTIC"] });
+    return;
+  }
+  if (input === "network-error") {
+    output({ ...base(), type: "assistant", error: "server_error", message: { role: "assistant", content: [] } });
+    result("", { subtype: "error_during_execution", is_error: true, errors: ["ECONNRESET PRIVATE_NETWORK_DIAGNOSTIC"] }); return;
+  }
+  if (input === "plugin-collision") {
+    output({ ...base(), type: "system", subtype: "commands_changed", commands: [{ name: "plugin:review" }] });
+    result("unexpected success");
+    return;
+  }
   if (input === "hold") return;
   if (input === "wait-steer") { current.waitSteer = true; return; }
   if (input === "crash") process.exit(3);

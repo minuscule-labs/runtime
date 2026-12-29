@@ -307,17 +307,30 @@ test("model, reasoning and skills are validated against discovery and passed to 
   await runtime.stop(plain.id);
 });
 
-test("stale saved skills fail startup without exposing the selection", async t => {
+test("a late SDK command update cannot silently widen a running skill selection", async t => {
   const { dir, runtime } = await selection(t);
-  await assert.rejects(runtime.start({ cwd: dir, skillIds: ["review", ...Array.from({ length: 16 }, (_, i) => `private-${i}`)] }),
-    { name: "ClaudeCodeSkillSelectionError", code: "claude_skills_unavailable", message: /selected skills/ });
+  const session = await runtime.start({ cwd: dir, skillIds: ["review"] });
+  try {
+    await assert.rejects(runtime.send(session.id, "plugin-collision"), /stream failed/);
+    assert.equal(await runtime.status(session.id), "offline");
+    await assert.rejects(runtime.send(session.id, "must not run"), /offline/);
+  } finally { await runtime.stop(session.id); }
+});
+
+test("stale saved skills do not block a direct start or first input", async t => {
+  const { dir, runtime } = await selection(t);
+  const skillIds = ["review", ...Array.from({ length: 16 }, (_, i) => `private-${i}`)];
+  const session = await runtime.start({ cwd: dir, skillIds });
+  await runtime.send(session.id, "hello");
+  assert.equal(skillIds.length, 17);
+  await runtime.stop(session.id);
 });
 
 test("unsupported selections are refused after discovery with the engine confirmed gone and no session created", async t => {
   const { dir, runtime, pid } = await selection(t);
   for (const config of [{ model: { provider: "anthropic", id: "nonexistent" } }, { reasoningLevel: "xhigh" as const },
-    { reasoningLevel: "minimal" as const }, { model: { provider: "anthropic", id: "haiku" }, reasoningLevel: "low" as const }, { skillIds: ["compact"] }, { skillIds: ["missing"] }]) {
-    await assert.rejects(runtime.start(config), /Unsupported|selected skills/);
+    { reasoningLevel: "minimal" as const }, { model: { provider: "anthropic", id: "haiku" }, reasoningLevel: "low" as const }]) {
+    await assert.rejects(runtime.start(config), /Unsupported/);
     const started = Number(await readFile(pid, "utf8")); assert.throws(() => process.kill(started, 0), { code: "ESRCH" });
   }
   await assert.rejects(runtime.start({ model: { provider: "openai", id: "gpt" }, cwd: dir }), /Unsupported/);

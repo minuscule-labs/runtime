@@ -79,6 +79,28 @@ test("native history runner proves tool output, cold resume, undisclosed recall 
   } finally { await f.close(); }
 });
 
+test("native runner never confirms manual suspension when an optional idle handshake is available", async () => {
+  const f = await fixture(), create = f.profile.create.bind(f.profile);
+  let confirmations = 0;
+  f.profile.create = () => {
+    const runtime = create(), lookup = runtime.getManagedSession.bind(runtime), suspend = runtime.suspend.bind(runtime);
+    return { ...runtime,
+      async suspend(id, ownerId) { await suspend(id, ownerId); return { sessionId: id, ownerId, generation: "fixture-generation", receiptId: "fixture-receipt" }; },
+      async confirmIdleSuspend() { confirmations++; throw Error("Manual verification must not grant automatic wake"); },
+      async getManagedSession(id, ownerId) {
+        const value = await lookup(id, ownerId);
+        return value?.state === "suspended" ? { ...value, state: "unavailable" } : value;
+      },
+    };
+  };
+  try {
+    const report = await f.run();
+    assert.equal(report.historyChecksPassed, true);
+    assert.equal(confirmations, 0);
+    assert.equal(f.state.creates, 2);
+  } finally { await f.close(); }
+});
+
 for (const scenario of ["response", "identity", "late-identity", "replay", "reread", "cleanup", "deleted-history", "rewritten-history", "startup"]) {
   test("native runner fails closed without retry: " + scenario, async () => {
     const f = await fixture(scenario);

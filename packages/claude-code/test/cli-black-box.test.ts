@@ -138,6 +138,8 @@ test("CLI black box: empty stop/resume preserves identity and inspection never a
   assert.equal(suspended.id, session.id); assert.equal(suspended.state, "suspended");
   assert.equal((await f.json("list"))[0].state, "suspended");
   safeSummary(suspended, f.root);
+  assert.deepEqual(await f.json("stop", flags), { suspended: true }, "explicit Stop also works on an empty worker slot");
+  assert.deepEqual(await f.json("get", flags), suspended, "repeated Stop does not create a receipt or change identity");
   assert.deepEqual(await f.json("history", flags), []);
   f.refused(await f.call("turn", { ...flags, "--turn-id": "not-submitted" }));
   assert.equal(await f.json("status", flags), "offline");

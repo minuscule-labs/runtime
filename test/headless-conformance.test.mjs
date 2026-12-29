@@ -385,7 +385,8 @@ test("claude-code: a managed full-permission tool turn survives stop and resume 
     await bounded(runtime.send(session.id, "edit the file").catch(error => { throw error; }), 30_000);
     assert.equal(await readFile(f.target, "utf8"), "written by the full-permission turn\nbash-ran\n");
     await runtime.suspend(session.id, OWNER);
-    assert.equal((await runtime.getManagedSession(session.id, OWNER))?.state, "suspended");
+    // Manual suspension does not acknowledge an automatic idle-resume grant.
+    assert.equal((await runtime.getManagedSession(session.id, OWNER))?.state, "unavailable");
     const history = await runtime.messages(session.id);
     assert.ok(history.some(m => m.role === "tool" && m.toolName === "Write") && history.some(m => m.role === "tool" && m.toolName === "Bash"));
     const next = new ClaudeCodeManagedRuntime(options);
@@ -427,7 +428,7 @@ test("claude-code: one runtime built without an owner serves several owners per 
     await runtime.destroy(a.id, "owner-b"); // Another owner's destroy finds nothing and must not touch it.
     assert.equal((await runtime.getManagedSession(a.id, "owner-a")).state, "active");
     await runtime.suspend(a.id, "owner-a");
-    assert.equal((await runtime.getManagedSession(a.id, "owner-a")).state, "suspended");
+    assert.equal((await runtime.getManagedSession(a.id, "owner-a")).state, "unavailable");
     // A fresh instance (an app restart) resumes durable sessions without replaying input.
     const restarted = new ClaudeCodeAgentRuntime(options);
     assert.equal((await restarted.getManagedSession(b.id, "owner-b")).state, "active");
@@ -486,7 +487,7 @@ test("claude-code: session profile, bridge events and integrations are observabl
     assert.equal(await runtime.inspectSessionProfile(session.id, "other-owner"), undefined);
     await runtime.suspend(session.id, OWNER);
     for (const inspect of ["inspectSessionProfile", "inspectSessionEvents", "inspectSessionIntegrations"]) assert.equal(await runtime[inspect](session.id, OWNER), undefined, inspect);
-    assert.equal((await runtime.getManagedSession(session.id, OWNER)).state, "suspended");
+    assert.equal((await runtime.getManagedSession(session.id, OWNER)).state, "unavailable");
     await runtime.destroy(session.id, OWNER);
   } finally {
     if (group) { try { process.kill(-group, "SIGKILL"); } catch { /* Gone. */ } await until(() => groupAbsent(group)); }

@@ -124,10 +124,11 @@ including builtins, through per-thread native config. Omission preserves harness
 defaults. IDs are hashes, not paths: of the plugin ID and skill name for plugin skills,
 so they survive plugin updates, and of the path otherwise (also for an engine that
 reports no plugin ID). Versions of a plugin skill listed together share one ID. Earlier path
-IDs still resolve at launch but are not listed; unknown IDs fail. Codex gives no signal that
-plugin skills have finished loading, so a missing ID cannot be told apart from a late one,
-and only listed skills can be turned off. The selection is resolved again on native
-allocation/resume without changing shared native configuration.
+IDs still resolve at launch but are not listed. Codex gives no plugin-load completion
+signal. Runtime waits for a bounded quiet period, skips absent IDs, and disables
+every unselected path in the resulting catalog. Paths added after discovery are
+outside that snapshot. Selection is resolved again on native allocation/resume
+without changing shared native configuration.
 
 `send`/`startTurn` accept Core image objects: PNG/JPEG/GIF/WebP with canonical base64,
 at most four images, 10 MiB each and 20 MiB combined. Ordered MIME/pixels participate
@@ -343,9 +344,14 @@ OS sandbox or a filesystem boundary, and stop does not undo tool side effects.
 **Launch options and input.** `capabilities({ cwd })` runs a short-lived prompt-less
 query (confirmed exit) and returns models, reasoning levels (`off` plus the engine's
 effort levels) and skills. `model` (`{ provider: "anthropic", id }`), `reasoningLevel`
-and `skillIds` are validated against it; unsupported choices are rejected, never
-downgraded, and a session whose engine reports a different model than requested fails
-closed. Images are sent as SDK image blocks when the model is discovered; `steer`
+and `skillIds` are validated before launch. Unsupported models and reasoning levels
+are rejected, and a session whose engine reports a different model fails closed.
+At native open or resume, a nonempty skill selection is intersected with a fresh
+prompt-less catalog before configuring the SDK. Claude also matches plugin name
+suffixes, so filters that would include an unselected plugin are skipped without
+changing the saved IDs. If initialization or a later SDK command update reveals
+a new unintended match, the session fails closed rather than reporting an
+incorrect verified profile. Images are sent as SDK image blocks when the model is discovered; `steer`
 queues a message into the running turn. History projects images as `[image]`.
 
 **API.** `new ClaudeCodeAgentRuntime({ permissions, managedRoot, nativeConfigRoot, executable })`
@@ -356,12 +362,41 @@ takes no owner: `startManaged`, `resume`, `suspend`, `forceStopManaged`, `destro
 `ClaudeCodeManagedRuntime` is the per-owner controller underneath. `start()` still
 makes an in-process, non-durable session.
 
+**Startup deadlines.** Skill discovery and native initialization share one monotonic
+`startupTimeoutMs` budget (30 seconds by default). Expiry aborts preparation before
+input dispatch; shutdown still requires separate exit verification. The optional
+`operationTimeouts` adapter property provides bounded `startTurnMs` and `resumeMs`
+acknowledgement allowances including cleanup and transport overhead. The first image
+turn's separate image-capability probe is included in the dispatch allowance as well.
+Hosts should use these only for those operations, retain short status-read limits and overall
+turn deadlines, and reconcile a lost acknowledgement only by the same turn ID.
+Timeout never authorizes replay, replacement, or clearing an uncertain fence.
+
 **Lifecycle.** Stop requires an idle worker, observes the worker group's absence, and
 only then reads the native transcript (the real engine finalizes it on exit). Whatever
 that check finds, the proven-gone worker is fenced and cleared; an ineligible history
 then fails the stop and refuses resume. A completed turn needs an exact tail match; an
 interrupted or failed turn only needs a structurally valid (or absent) transcript.
-Resume requires `{ allowStopped: true }`. Supported history is the engine's linear
+Explicit Stop and forced recovery require `{ allowStopped: true }` to resume.
+Owner-scoped `suspend` proves worker exit, rotates the generation and checks clean
+history, but stays fenced. It may return a private `ManagedSessionSuspendReceipt`.
+Only a host performing intentional idle sleep may pass a successfully returned
+receipt to `confirmIdleSuspend(id, owner, receipt)`; retirement and task closure
+must discard it. Confirmation validates owner, session, generation and receipt ID.
+Only a persisted positive confirmation permits automatic cold resume, even if an
+incomplete creation or failed cleanup left the old boolean fence unset. Stop
+invalidates pending and confirmed receipts; launch consumes confirmation. Automatic
+resume still revalidates history and cannot clear a concurrent Stop fence.
+A separate owner/session mutex covers initial publication through readiness/cleanup
+and physical suspend/resume. Lost or late suspension returns never deliver a usable
+receipt and do not rely on compensating writes to block wake. Mutex waiting counts
+against the suspension deadline. The mutex reuses the existing crash-safe SQLite
+primitive; metadata admission and forced Stop remain independently available.
+Private v6 manifests carry idle confirmation; v3–v5 remain readable. Receipts are
+issued only for v5+ policy manifests; older material stays explicit-resume-only.
+Confirmation is optional in the shared contract: Codex and Pi retain their existing
+void-returning suspend behavior. No confirmation is inferred from inventory alone.
+Neither path replays input. Supported history is the engine's linear
 format for versions `>=2.1.300 <3` (tool, image and steering rows included); compaction
 and branching fail closed. The engine version is recorded and a changed major is refused.
 Recovery is explicit and absence-proven; see the
@@ -389,7 +424,8 @@ Claude Code the same way.
 interface AgentRuntime {
   start(config?: AgentStartConfig): Promise<AgentSession>;
   startManaged?(config: AgentStartConfig, ownerId: string): Promise<ManagedAgentSession>;
-  suspend?(managedSessionId: string, ownerId: string): Promise<void>;
+  suspend?(managedSessionId: string, ownerId: string): Promise<void | ManagedSessionSuspendReceipt>;
+  confirmIdleSuspend?(managedSessionId: string, ownerId: string, receipt: ManagedSessionSuspendReceipt): Promise<void>;
   forceStopManaged?(managedSessionId: string, ownerId: string): Promise<void>;
   resume?(managedSessionId: string, ownerId: string, options?: { allowStopped?: boolean }): Promise<ManagedAgentSession>;
   destroy?(managedSessionId: string, ownerId: string): Promise<void>;
@@ -435,6 +471,12 @@ Resolution means adapter acceptance, not proof the model
 applied the guidance. A timeout is an uncertain result and must not be replayed
 automatically. Applications that need durable request receipts supply them above
 Runtime; this method does not add an exactly-once request ledger.
+
+### Provider authentication failures
+
+A terminal failed turn may carry `failureCode: "authentication_required"` with fixed, adapter-specific sign-in guidance. Consumers must use the code, not parse provider diagnostic text. This is distinct from browser/bridge authentication, network failures and tool errors. Native diagnostics are not returned as the turn error.
+
+Authentication is restored explicitly in the native harness. The managed session, selection and retained turn receipt remain intact; retrying its existing caller ID does not resend input. New explicitly requested work can proceed after authentication is restored. A native retry that is still active remains running until genuine settlement, cancellation or its existing deadline; observing an auth error does not interrupt or replace it.
 
 ## Managed-session lifecycle
 
@@ -547,7 +589,7 @@ const session = await runtime.start({
 
 Omitting `skillIds` preserves the harness's default skill behavior. Supplying an empty array explicitly disables discovered skills for adapters that support selection. The Pi adapter discovers skills from its available-command RPC response, keeps native paths private, resolves selected ids again before launch and resume, and starts the owned process with only those skills. Skill changes require a new session.
 
-With Pi, a selected skill that has been deleted or renamed is left out instead of stopping the start or resume. Codex and Claude Code still refuse, because a skill that loads late looks the same as a missing one. The remaining selection still applies, an empty remainder means no skills, and the stored selection is not rewritten, so a restored skill returns on the next resume. Compare the selection with `capabilities()` to report what is missing. Malformed ids are still rejected.
+Pi, Codex and Claude Code skip missing skills without changing the saved selection. An empty match stays restricted; it does not fall back to defaults. A returning skill can be selected again automatically on the next native open or resume. Invalid selections and failed discovery are not treated as an empty catalog.
 
 Owned Pi workers inherit their host's environment. Authorized API workflows can use existing shell tools; credentials must reach the actual host process, not only an interactive terminal. Runtime does not provision secrets or treat Skills as credential grants.
 

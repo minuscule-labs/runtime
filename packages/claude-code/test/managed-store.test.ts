@@ -35,6 +35,44 @@ test("persists private ClaudeCode resume material across store instances without
   assert.equal((await stat(f.path)).nlink, 1);
 });
 
+test("v6 idle confirmations persist, revoke atomically, and are consumed by reservation", async t => {
+  const f = await fixture(t);
+  const modern = { ...f.manifest, version: 6 as const,
+    policy: { ...f.manifest.policy, permissions: "readOnly" as const, tools: ["Read", "Grep", "Glob"] } };
+  await f.store.create(modern);
+  let m = await f.store.update(modern.id, modern.ownerId, 0, { requiresExplicitResume: true });
+  const pending = { generation: m.generation, receiptId: "11111111-2222-4333-8444-555555555555", confirmed: false };
+  m = await f.store.update(m.id, m.ownerId, m.revision, { idleSuspension: pending });
+  assert.deepEqual((await new ClaudeCodeManagedStore(f.root).read(m.id, m.ownerId))?.idleSuspension, pending);
+  await assert.rejects(f.store.update(m.id, m.ownerId, m.revision, { requiresExplicitResume: false }));
+  m = await f.store.update(m.id, m.ownerId, m.revision, { requiresExplicitResume: false, idleSuspension: { ...pending, confirmed: true } });
+  m = await f.store.update(m.id, m.ownerId, m.revision, { requiresExplicitResume: true });
+  assert.equal(m.idleSuspension, undefined);
+  m = await f.store.update(m.id, m.ownerId, m.revision, { idleSuspension: pending });
+  m = await f.store.update(m.id, m.ownerId, m.revision, { generation: "later-generation" });
+  assert.equal(m.idleSuspension, undefined);
+  const latest = { ...pending, generation: m.generation, confirmed: true };
+  m = await f.store.update(m.id, m.ownerId, m.revision, { requiresExplicitResume: false, idleSuspension: latest });
+  m = await f.store.withSessionLock(m.id, m.ownerId, lease => lease.reserveWorker(m.revision, m.generation,
+    "11111111-2222-4333-8444-555555555555", join(f.directory, "entry.js")));
+  assert.equal(m.idleSuspension, undefined); assert.equal(m.version, 6);
+});
+
+test("idle confirmations cannot be created with a session or attached to malformed scope", async t => {
+  const f = await fixture(t);
+  const modern = { ...f.manifest, version: 6 as const,
+    policy: { ...f.manifest.policy, permissions: "readOnly" as const, tools: ["Read", "Grep", "Glob"] } };
+  const pending = { generation: modern.generation, receiptId: "11111111-2222-4333-8444-555555555555", confirmed: true };
+  await assert.rejects(f.store.create({ ...modern, idleSuspension: pending }));
+  await f.store.create(modern);
+  for (const idleSuspension of [{ ...pending, generation: "other-generation" }, { ...pending, receiptId: "invalid" },
+    { ...pending, unexpected: true }, { ...pending, confirmed: "yes" }]) {
+    await assert.rejects(f.store.update(modern.id, modern.ownerId, 0, { idleSuspension } as any));
+  }
+  await assert.rejects(f.store.update(modern.id, modern.ownerId, 0, { idleSuspension: { ...pending, confirmed: false } }));
+  assert.deepEqual(await f.store.read(modern.id, modern.ownerId), modern);
+});
+
 test("exact owner isolation and traversal rejection", async t => {
   const f = await fixture(t);
   await f.store.create(f.manifest);

@@ -183,8 +183,13 @@ for (const mode of ["offline", "wrong-identity", "redirect"] as const) {
   });
 }
 
+test("readiness accepts a bounded allowance larger than native startup", async t => {
+  const f = await fixture(t);
+  assert.deepEqual(await ready({ ...f.options, timeoutMs: 60_000 }), { state: "ready", status: "idle" });
+});
+
 test("invalid readiness deadlines reject before HTTP or lifecycle observation", async t => {
   const f = await fixture(t), before = await f.read();
-  for (const timeoutMs of [0, 1.5, 30_001]) await assert.rejects(ready({ ...f.options, timeoutMs }), /Invalid Claude Code readiness deadline/);
+  for (const timeoutMs of [0, 1.5, 2_147_483_648, Infinity]) await assert.rejects(ready({ ...f.options, timeoutMs }), /Invalid Claude Code readiness deadline/);
   assert.equal(f.requests.length, 0); assert.deepEqual(await f.read(), before);
 });

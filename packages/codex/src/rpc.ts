@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 
-import { RUNTIME_INPUT_LIMITS } from "@minu/runtime-core";
+import { RUNTIME_INPUT_LIMITS, RuntimeAuthenticationRequiredError, nativeAuthenticationError } from "@minu/runtime-core";
 import { CodexNotInstalledError } from "./errors.js";
 const MAX_FRAME_BYTES = RUNTIME_INPUT_LIMITS.transportBytes;
 
@@ -24,6 +24,7 @@ export interface CodexNotification {
 }
 
 interface PendingRequest {
+  method: string;
   resolve(value: unknown): void;
   reject(error: Error): void;
   timer: NodeJS.Timeout;
@@ -96,7 +97,7 @@ export class CodexRpcProcess {
         // The outcome is uncertain: do not leave a worker accepting new work after a deadline.
         this.abort(new Error(`Codex ${method} timed out; session stopped`));
       }, this.requestTimeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { method, resolve, reject, timer });
     });
     this.write({ id, method, params });
     return result;
@@ -216,7 +217,9 @@ export class CodexRpcProcess {
     if (frame.error !== undefined) {
       // A control/read failure can include earlier image inputs or credentials,
       // not only the current request. Never retain/publish native error payloads.
-      request.reject(new CodexRpcResponseError("Codex native request failed"));
+      const error = record(frame.error);
+      request.reject(request.method === "turn/start" && nativeAuthenticationError(error)
+        ? new RuntimeAuthenticationRequiredError("codex") : new CodexRpcResponseError("Codex native request failed"));
     } else if (Object.hasOwn(frame, "result")) request.resolve(frame.result);
     else {
       request.reject(new Error("Invalid Codex response"));

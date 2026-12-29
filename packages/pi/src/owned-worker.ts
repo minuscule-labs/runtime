@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { hostToolDefinitions } from "@minu/runtime-core";
+import { hostToolDefinitions, RuntimeAuthenticationRequiredError, nativeAuthenticationError, nativeAuthenticationErrorMessage } from "@minu/runtime-core";
 import { createOwnedHostTools, type OwnedHostTools } from "./host-tools.js";
 import type { AgentReasoningLevel, AgentStatus, RuntimeImageContent } from "@minu/runtime-core";
 import { normalizePiMessages } from "./messages.js";
@@ -23,6 +23,7 @@ import { createPiBridgeServer, SessionBusyError, type PiBridgeServer } from "./s
 import { nativeQueueState, PiSteeringRejectedError, settleOwnedTurn, steerOwnedTurn, type PiSteeringTurn } from "./turn-steering.js";
 
 interface PendingTurn extends PiSteeringTurn {
+  nativeFailure?: Error;
   resolve(): void;
   reject(error: Error): void;
 }
@@ -101,10 +102,11 @@ function finishTurn(completed: PendingTurn, error?: Error): void {
   // Close steering admission before any await, including prompt-preflight failure.
   const settling = queueVerified && completed.dispatched ? settleOwnedTurn(rpc!, completed, sessionId!) : Promise.resolve();
   completed.nativeSettled = true;
+  const failure = error ?? completed.nativeFailure;
   void settling.then(() => {
     if (pending !== completed || shuttingDown) return;
     pending = undefined;
-    if (error) completed.reject(error);
+    if (failure) completed.reject(failure);
     else {
       bridge?.publish({ type: "turn_completed", sessionId: sessionId!, operationId: completed.operationId, timestamp: new Date().toISOString() });
       completed.resolve();
@@ -125,7 +127,20 @@ function handleEvent(event: RpcEvent): void {
   if (!sessionId) return;
   const timestamp = new Date().toISOString();
   if (event.type === "agent_start") publishStatus("working");
-  else if (event.type === "agent_settled") {
+  else if (event.type === "message_end") {
+    const message = event.message as Record<string, unknown> | undefined;
+    if (pending?.dispatched && !pending.nativeSettled && message?.role === "assistant") {
+      if (message.stopReason === "error") {
+        // Scope failure to this execution and await genuine native settlement/queue proof.
+        // A previous tool-loop assistant is not a successful final answer after this error.
+        pending.nativeFailure = nativeAuthenticationError(message.error) || nativeAuthenticationErrorMessage(message.errorMessage)
+          ? new RuntimeAuthenticationRequiredError("pi") : new Error("Pi native turn failed");
+      } else if (message.stopReason === "stop" || message.stopReason === "length") {
+        // A native retry may recover inside the same accepted operation.
+        pending.nativeFailure = undefined;
+      }
+    }
+  } else if (event.type === "agent_settled") {
     const completed = pending;
     if (completed) {
       finishTurn(completed);

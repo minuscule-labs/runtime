@@ -6,7 +6,7 @@ import type {
   RuntimeActivityEvent, RuntimeActivityOptions, RuntimeImageContent, RuntimeInputCapabilities,
   RuntimeMessage, RuntimeSessionCapabilities, RuntimeLaunchCapabilities, RuntimeSessionProfile, RuntimeSessionEvents,
 } from "@minu/runtime-core";
-import { HostToolInvoker, hostToolDefinitions, type RuntimeHostToolTarget, runtimeInput, RUNTIME_INPUT_LIMITS, sessionProfile } from "@minu/runtime-core";
+import { authenticationRequiredMessage, RuntimeAuthenticationRequiredError, nativeAuthenticationError, HostToolInvoker, hostToolDefinitions, type RuntimeHostToolTarget, runtimeInput, RUNTIME_INPUT_LIMITS, sessionProfile } from "@minu/runtime-core";
 import { finalResponse, normalizeCodexItem, toolName } from "./messages.js";
 import { CodexRpcProcess, CodexRpcResponseError, record, type CodexNotification, type CodexRpcOptions } from "./rpc.js";
 import { readNativeHistory, readNativeCheckpoint, historyTools, type CodexHistoryTool, type CodexHistoryCheckpoint, validateNativeResume, validateNativeThreadId } from "./native-resume.js";
@@ -536,8 +536,10 @@ export class CodexAgentRuntime implements AgentRuntime {
       if (session.active === execution && native.status !== "inProgress") this.finishNative(session, execution, native);
     } catch (error) {
       if (session.active === execution) this.finish(session, execution, session.stopping ? "interrupted" : "failed",
-        session.stopping ? undefined : error instanceof CodexRpcResponseError ? "Codex native turn request failed"
-          : error instanceof Error ? error.message : "Codex turn failed");
+        session.stopping ? undefined : error instanceof RuntimeAuthenticationRequiredError ? authenticationRequiredMessage("codex")
+          : error instanceof CodexRpcResponseError ? "Codex native turn request failed"
+          : error instanceof Error ? error.message : "Codex turn failed",
+        !session.stopping && error instanceof RuntimeAuthenticationRequiredError ? "authentication_required" : undefined);
     }
   }
 
@@ -589,16 +591,22 @@ export class CodexAgentRuntime implements AgentRuntime {
     } else if (native.status === "interrupted") this.finish(session, execution, "interrupted");
     // Native diagnostics may contain prior image inputs or private credentials,
     // even when this particular turn was text-only or followed a cold resume.
-    else this.finish(session, execution, "failed", "Codex native turn failed");
+    else {
+      const error = record(native.error);
+      const auth = nativeAuthenticationError(error);
+      this.finish(session, execution, "failed", auth ? authenticationRequiredMessage("codex") : "Codex native turn failed",
+        auth ? "authentication_required" : undefined);
+    }
   }
 
-  private finish(session: Session, execution: Execution, status: AgentTurn["status"], error?: string): void {
+  private finish(session: Session, execution: Execution, status: AgentTurn["status"], error?: string, failureCode?: AgentTurn["failureCode"]): void {
     if (execution.turn.status !== "running") return;
     execution.hostAbort.abort();
     execution.turn.status = status;
     execution.turn.updatedAt = new Date().toISOString();
-    if (error && execution.hasImages) error = "Codex image turn failed";
+    if (error && execution.hasImages && failureCode !== "authentication_required") error = "Codex image turn failed";
     if (error) execution.turn.error = error;
+    if (status === "failed" && failureCode) execution.turn.failureCode = failureCode;
     let originalPromptDeduplicated = false;
     if (execution.nativeId) session.historyTools.push(...historyTools(execution.nativeId, execution.items.values()));
     for (const item of execution.items.values()) {

@@ -10,7 +10,7 @@ import type {
   RuntimeSessionProfile,
   RuntimeImageContent,
 } from "@minu/runtime-core";
-import { sessionProfile, SESSION_PROFILE_LIMITS, SESSION_EVENTS_LIMITS, sessionIntegrations, SESSION_INTEGRATIONS_LIMITS, type RuntimeIntegrationSnapshot, runtimeInput, RuntimeInputError, RUNTIME_INPUT_LIMITS } from "@minu/runtime-core";
+import { RuntimeAuthenticationRequiredError, sessionProfile, SESSION_PROFILE_LIMITS, SESSION_EVENTS_LIMITS, sessionIntegrations, SESSION_INTEGRATIONS_LIMITS, type RuntimeIntegrationSnapshot, runtimeInput, RuntimeInputError, RUNTIME_INPUT_LIMITS } from "@minu/runtime-core";
 import { SessionEventLog } from "./session-events.js";
 import { PiSteeringRejectedError } from "./turn-steering.js";
 import { hostToolTarget, type RuntimeHostToolTarget } from "@minu/runtime-core";
@@ -101,7 +101,7 @@ export async function createPiBridgeServer(options: PiBridgeServerOptions): Prom
       eventLog?.record("turn_dispatch_returned");
     } catch (error) {
       eventLog?.record("turn_dispatch_failed");
-      if (images.length && !(error instanceof SessionBusyError)) throw new Error("Image dispatch failed");
+      if (images.length && !(error instanceof SessionBusyError) && !(error instanceof RuntimeAuthenticationRequiredError)) throw new Error("Image dispatch failed");
       throw error;
     }
   };
@@ -152,7 +152,10 @@ export async function createPiBridgeServer(options: PiBridgeServerOptions): Prom
     } catch (error) {
       if (interrupted()) return;
       turn.status = "failed";
-      turn.error = images.length ? "Image turn failed" : error instanceof Error ? error.message : String(error);
+      if (error instanceof RuntimeAuthenticationRequiredError) {
+        turn.failureCode = "authentication_required";
+        turn.error = error.message;
+      } else turn.error = images.length ? "Image turn failed" : "Pi turn failed";
       turn.updatedAt = new Date().toISOString();
       eventLog?.record("turn_failed");
     } finally {

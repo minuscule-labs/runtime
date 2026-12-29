@@ -78,11 +78,13 @@ type WorkerOperation =
 /** Internal resume material. Never expose this as a sanitized inventory/profile. */
 export interface ClaudeCodeManagedManifest {
   /** 3 predates launch identity (bootIdentity/markers); 4 predates the permission policy (read as readOnly). All stay readable. */
-  version: 3 | 4 | 5;
+  version: 3 | 4 | 5 | 6;
   runtime: "claude-code";
   revision: number;
   generation: string;
   requiresExplicitResume: boolean;
+  /** v6: positive idle confirmation; absent/unconfirmed never grants cold resume. */
+  idleSuspension?: { generation: string; receiptId: string; confirmed: boolean };
   id: string;
   ownerId: string;
   native: ClaudeCodeNativeBinding;
@@ -96,6 +98,8 @@ export interface ClaudeCodeManagedManifest {
 export interface ClaudeCodeManifestPatch {
   generation?: string;
   requiresExplicitResume?: boolean;
+  version?: 6;
+  idleSuspension?: ClaudeCodeManagedManifest["idleSuspension"] | null;
 }
 
 /** A lease expires with its lock callback. Native binding is one-way and immutable. */
@@ -231,10 +235,15 @@ function validate(value: ClaudeCodeManagedManifest): void {
   if (config?.hostTools !== undefined) hostToolDefinitions(config.hostTools);
   const native = value.native;
   const policy = value.policy;
-  if (![3, 4, 5].includes(value.version) || value.runtime !== "claude-code"
-    || !keys(value, ["version", "runtime", "revision", "generation", "requiresExplicitResume", "id", "ownerId", "native", "worker", "lastDispatch", "launchConfig", "policy", "createdAt"])
+  if (![3, 4, 5, 6].includes(value.version) || value.runtime !== "claude-code"
+    || !keys(value, ["version", "runtime", "revision", "generation", "requiresExplicitResume", "idleSuspension", "id", "ownerId", "native", "worker", "lastDispatch", "launchConfig", "policy", "createdAt"])
     || !Number.isSafeInteger(value.revision) || value.revision < 0 || value.revision >= Number.MAX_SAFE_INTEGER
     || typeof value.requiresExplicitResume !== "boolean"
+    || (value.idleSuspension !== undefined && !(value.version === 6 && record(value.idleSuspension)
+      && keys(value.idleSuspension, ["generation", "receiptId", "confirmed"])
+      && value.idleSuspension.generation === value.generation && UUID.test(value.idleSuspension.receiptId)
+      && typeof value.idleSuspension.confirmed === "boolean" && value.worker?.state === "none"
+      && value.requiresExplicitResume === !value.idleSuspension.confirmed))
     || typeof value.createdAt !== "string" || !Number.isFinite(Date.parse(value.createdAt))
     || !record(native) || !(native.state === "pending" ? keys(native, ["state"])
       : ["creating", "bound"].includes(native.state) && typeof native.sessionId === "string"
@@ -285,6 +294,15 @@ export class ClaudeCodeManagedStore {
     await privateDirectory(this.root, create);
     await privateDirectory(directory, create);
     return directory;
+  }
+
+  /** Serialize initial creation and healthy suspend/resume through confirmation,
+   * without holding the metadata/admission lease across worker RPC. Forced Stop
+   * retains independent access and may fence these operations at any time. */
+  async withResumeLock<T>(id: string, ownerId: string, operation: () => Promise<T>, timeoutMs: number, create = false): Promise<T> {
+    identity(id);
+    const directory = await this.verify(ownerId, create);
+    return withClaudeCodeLifecycleLock(join(directory, `.resume-${id}.sqlite`), operation, timeoutMs);
   }
 
   async withSessionLock<T>(
@@ -350,7 +368,7 @@ export class ClaudeCodeManagedStore {
   async create(manifest: ClaudeCodeManagedManifest): Promise<void> {
     const snapshot = JSON.parse(JSON.stringify(manifest)) as ClaudeCodeManagedManifest;
     validate(snapshot);
-    if (snapshot.revision !== 0 || snapshot.native.state !== "pending" || snapshot.worker.state !== "none" || snapshot.lastDispatch.state !== "none" || snapshot.requiresExplicitResume) {
+    if (snapshot.revision !== 0 || snapshot.native.state !== "pending" || snapshot.worker.state !== "none" || snapshot.lastDispatch.state !== "none" || snapshot.requiresExplicitResume || snapshot.idleSuspension !== undefined) {
       throw new Error("New Claude Code metadata must be pending, unfenced revision zero");
     }
     const data = this.encode(snapshot);
@@ -388,11 +406,19 @@ export class ClaudeCodeManagedStore {
   }
   private async updateLocked(id: string, ownerId: string, revision: number, patch: ClaudeCodeManifestPatch): Promise<ClaudeCodeManagedManifest> {
     const snapshot = JSON.parse(JSON.stringify(patch)) as ClaudeCodeManifestPatch;
-    if (!record(snapshot) || !Object.keys(snapshot).length || !keys(snapshot, ["generation", "requiresExplicitResume"])) {
+    if (!record(snapshot) || !Object.keys(snapshot).length || !keys(snapshot, ["generation", "requiresExplicitResume", "version", "idleSuspension"])
+      || (snapshot.version !== undefined && snapshot.version !== 6)) {
       throw new Error("Invalid Claude Code manifest update");
     }
     const current = await this.current(id, ownerId, revision);
-    return this.publishUpdate({ ...current, ...snapshot, revision: current.revision + 1 });
+    const next = { ...current, ...snapshot, revision: current.revision + 1 } as ClaudeCodeManagedManifest;
+    // A human fence or a new generation revokes receipts atomically, even when
+    // no worker exists. Explicit receipt publication/confirmation is separate.
+    if (snapshot.idleSuspension === null || (snapshot.idleSuspension === undefined
+      && (snapshot.requiresExplicitResume === true || (snapshot.generation !== undefined && snapshot.generation !== current.generation)))) {
+      delete next.idleSuspension;
+    }
+    return this.publishUpdate(next);
   }
   private async bindLocked(id: string, ownerId: string, revision: number, sessionId: string, bind: boolean): Promise<ClaudeCodeManagedManifest> {
     if (typeof sessionId !== "string" || !UUID.test(sessionId)) throw new Error("Invalid Claude Code native session identity");
@@ -468,7 +494,9 @@ export class ClaudeCodeManagedStore {
       }
       next = { state: "reserved", generation, reservationId: operation.reservationId, workerExecutable: operation.workerExecutable,
         ...(operation.launch ? { marked: true as const, ...(operation.launch.bootIdentity ? { bootIdentity: operation.launch.bootIdentity } : {}) } : {}) };
-      return this.publishUpdate({ ...current, revision: current.revision + 1, ...(operation.launch ? { version: Math.max(current.version, 4) as 4 | 5 } : {}), worker: next });
+      const reserved = { ...current, revision: current.revision + 1, ...(operation.launch ? { version: Math.max(current.version, 4) as 4 | 5 | 6 } : {}), worker: next };
+      delete reserved.idleSuspension;
+      return this.publishUpdate(reserved);
     } else {
       if (worker.state === "none" || worker.reservationId !== operation.reservationId) throw new ClaudeCodeManifestConflictError("Claude Code worker reservation changed");
       if (operation.type === "release") {

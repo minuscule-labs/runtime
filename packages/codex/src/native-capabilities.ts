@@ -95,8 +95,8 @@ async function settledSkills(rpc: CodexRpcProcess, cwd: string): Promise<NativeS
 }
 export async function skillOverrides(rpc: CodexRpcProcess, cwd: string, ids: string[]): Promise<Record<string, unknown>> {
   const skills = await settledSkills(rpc, cwd);
-  // Selections saved before plugin identities existed hold path identities.
-  if (ids.some(id => !skills.some(s => s.id === id || s.pathId === id))) throw new Error("Selected native skill is unavailable");
+  // Match only discovered paths (including pre-plugin path IDs). An empty match
+  // still sends explicit disables, never the thread's default selection.
   return { skills: { config: skills.map(skill => ({ path: skill.path, enabled: ids.includes(skill.id) || ids.includes(skill.pathId) })) } };
 }
 

@@ -6,12 +6,13 @@ import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ChildProcess } from "node:child_process";
 import { runtimeInput, type AgentRuntime, type AgentStartConfig, type ManagedAgentSession, type ManagedSessionSummary,
-  type RuntimeImageContent, type RuntimeActivityOptions, type RuntimeLaunchCapabilities } from "@minu/runtime-core";
+  type RuntimeImageContent, type RuntimeActivityOptions, type RuntimeLaunchCapabilities, type ManagedSessionSuspendReceipt } from "@minu/runtime-core";
 import { CLAUDE_CODE_FORBIDDEN_ENV, ClaudeCodeAuthRequiredError, ClaudeCodeNotInstalledError, ClaudeCodeUnsupportedVersionError, claudeCodeNativeEnvironment, resolveClaudeCodeConfigRoot } from "./native-config.js";
 import { ClaudeCodeSkillSelectionError, claudeCodeCapabilities, validateClaudeCodeSelection, verifyClaudeCodeSelection } from "./launch-options.js";
 import { resolveClaudeCodePermissions, type ClaudeCodePermissions } from "./permissions.js";
 import { claudeCodeHostToolsSupported } from "./host-tools.js";
 import { requireClaudeCodeAuth } from "./probe.js";
+import { claudeCodeStartupAllowances } from "./startup-budget.js";
 import { ClaudeCodeManagedStore, type ClaudeCodeManagedManifest } from "./managed-store.js";
 import { decodeClaudeCodeWorkerBootstrap, type ClaudeCodeWorkerBootstrap } from "./worker-entry.js";
 import { launchClaudeCodeWorker } from "./worker-launch.js";
@@ -53,6 +54,7 @@ export class ClaudeCodeManagedRuntime implements AgentRuntime {
   private readonly options: ClaudeCodeManagedRuntimeOptions;
   private readonly nativeOptions: NonNullable<ClaudeCodeManagedRuntimeOptions["nativeOptions"]>;
   private readonly store: ClaudeCodeManagedStore;
+  get operationTimeouts() { return claudeCodeStartupAllowances({ ...this.nativeOptions, managedTimeoutMs: this.options.timeoutMs }); }
   // Original local handles remain private, not recovered-PID control capabilities.
   private readonly ownedChildren = new Map<string, ChildProcess>();
   constructor(options: ClaudeCodeManagedRuntimeOptions) {
@@ -112,7 +114,7 @@ export class ClaudeCodeManagedRuntime implements AgentRuntime {
   private inputClient(registration: ClaudeCodeWorkerConnection): ClaudeCodeWorkerClient {
     // First input may allocate/initialize native lazily. Short status budgets must
     // not time out a healthy SDK startup after accepting uncertain input.
-    return new ClaudeCodeWorkerClient(registration, Math.min(2_147_483_647, (this.nativeOptions.startupTimeoutMs ?? 30_000) + 5_000));
+    return new ClaudeCodeWorkerClient(registration, this.operationTimeouts.startTurnMs);
   }
   private async launch(id: string): Promise<ManagedAgentSession> {
     const attempt = await launchClaudeCodeWorker({ storeRoot: this.options.storeRoot, sessionId: id, ownerId: this.options.ownerId,
@@ -123,7 +125,7 @@ export class ClaudeCodeManagedRuntime implements AgentRuntime {
     }
     if (attempt.state !== "adopted" || !attempt.registration) throw unavailable();
     if ((await waitForClaudeCodeWorkerReady({ store: this.store, scope: attempt.scope, registration: attempt.registration,
-      timeoutMs: this.options.timeoutMs ?? 15_000 })).state !== "ready") throw unavailable();
+      timeoutMs: this.operationTimeouts.readinessMs })).state !== "ready") throw unavailable();
     const m = await this.store.read(id, this.options.ownerId); if (!m) throw unavailable(); return this.session(m);
   }
   /** Models, reasoning levels and skills for this cwd from a short-lived prompt-less query. Requires a native login. */
@@ -157,25 +159,52 @@ export class ClaudeCodeManagedRuntime implements AgentRuntime {
         verifySelectedSkills: Boolean(config.skillIds?.length),
         startupTimeoutMs: this.nativeOptions.startupTimeoutMs, shutdownTimeoutMs: this.nativeOptions.shutdownTimeoutMs, isolate: this.options.isolateConfiguration });
       if (config.hostTools?.length && !claudeCodeHostToolsSupported(probe.version)) throw new ClaudeCodeUnsupportedVersionError();
-      // Unsupported model/effort/skills are refused, never silently replaced, and before any manifest exists.
+      // Check discovery and model/effort before persistence. Keep the complete skill selection for future opens.
       verifyClaudeCodeSelection(config, probe);
       const policy = resolveClaudeCodePermissions(this.options.permissions);
-      await this.store.create({ version: 5, runtime: "claude-code", id, ownerId, revision: 0, generation, requiresExplicitResume: false,
-        native: { state: "pending" }, worker: { state: "none" }, lastDispatch: { state: "none" }, launchConfig: { ...config, cwd },
-        policy: { configuration: this.options.isolateConfiguration ? "isolated" : "native", nativeConfigRoot: await this.root(), ...policy, ...(probe.version ? { engineVersion: probe.version } : {}) }, createdAt: new Date().toISOString() });
-      // A failed launch/readiness must not orphan the manifest or a worker: run the stop path, and drop the
-      // record only once absence is proven. Otherwise it stays fenced and listed for a later forceStopManaged.
-      try { return await this.launch(id); }
-      catch (error) { await recoverClaudeCodeWorker(this.store, id, ownerId, { remove: true }).catch(() => {}); throw error; }
+      // Own initial admission before publishing a discoverable empty slot. A
+      // queued resume must wait for this launch and its possible cleanup, not
+      // claim the slot and have its worker removed by the original creator.
+      return this.store.withResumeLock(id, ownerId, async () => {
+        try {
+          await this.store.create({ version: 6, runtime: "claude-code", id, ownerId, revision: 0, generation, requiresExplicitResume: false,
+            native: { state: "pending" }, worker: { state: "none" }, lastDispatch: { state: "none" }, launchConfig: { ...config, cwd },
+            policy: { configuration: this.options.isolateConfiguration ? "isolated" : "native", nativeConfigRoot: await this.root(), ...policy, ...(probe.version ? { engineVersion: probe.version } : {}) }, createdAt: new Date().toISOString() });
+          return await this.launch(id);
+        } catch (error) {
+          // Publication may have committed before its return failed. Best-effort
+          // cleanup needs absence proof; failed cleanup never supplies a grant.
+          await recoverClaudeCodeWorker(this.store, id, ownerId, { remove: true }).catch(() => {});
+          throw error;
+        }
+      }, this.operationTimeouts.resumeMs, true);
     });
   }
-  suspend(id: string, ownerId: string): Promise<void> {
+  private suspendSession(id: string, ownerId: string, issueReceipt: boolean): Promise<void | ManagedSessionSuspendReceipt> {
     return this.guard(async () => {
       this.owner(ownerId); const m = await this.store.read(id, ownerId); if (!m) throw unavailable(); await this.nativeRoot(m);
-      await suspendClaudeCodeWorker(this.store, id, ownerId, await this.host(), this.options.timeoutMs);
+      return suspendClaudeCodeWorker(this.store, id, ownerId, await this.host(), this.options.timeoutMs, { issueReceipt });
     });
   }
-  stop(id: string) { return this.suspend(id, this.options.ownerId); }
+  suspend(id: string, ownerId: string) { return this.suspendSession(id, ownerId, true); }
+  async stop(id: string) { await this.suspendSession(id, this.options.ownerId, false); }
+  confirmIdleSuspend(id: string, ownerId: string, receipt: ManagedSessionSuspendReceipt): Promise<void> {
+    return this.guard(async () => {
+      this.owner(ownerId);
+      const proof = structuredClone(receipt);
+      return this.store.withResumeLock(id, ownerId, async () => {
+        await this.store.withSessionLock(id, ownerId, async lease => {
+          const current = await this.store.read(id, ownerId), pending = current?.idleSuspension;
+          if (!current || current.worker.state !== "none" || !pending || !proof
+            || proof.sessionId !== id || proof.ownerId !== ownerId || proof.generation !== current.generation
+            || proof.generation !== pending.generation || proof.receiptId !== pending.receiptId) throw unavailable();
+          await this.nativeRoot(current);
+          if (pending.confirmed) return; // Exact acknowledgement retry; no resume or input.
+          await lease.update(current.revision, { requiresExplicitResume: false, idleSuspension: { ...pending, confirmed: true } });
+        });
+      }, this.options.timeoutMs ?? 15_000);
+    });
+  }
   /** Fence, one admission-bypassing stop, then absence proof or verified termination. Never clears on uncertainty. */
   forceStopManaged(id: string, ownerId: string): Promise<void> {
     return this.guard(async () => {
@@ -194,25 +223,28 @@ export class ClaudeCodeManagedRuntime implements AgentRuntime {
   }
   resume(id: string, ownerId: string, options?: { allowStopped?: boolean }): Promise<ManagedAgentSession> {
     return this.guard(async () => {
-      this.owner(ownerId); const m = await this.store.read(id, ownerId); if (!m) throw unavailable(); await this.nativeRoot(m);
-      if (m.worker.state === "live" && !m.requiresExplicitResume) {
-        const live = await this.live(id);
-        if ((await waitForClaudeCodeWorkerReady({ store: this.store, scope: live.scope, registration: live.bytes,
-          timeoutMs: this.options.timeoutMs ?? 15_000 })).state !== "ready") throw unavailable();
-        return this.session(m); // Reconnect only; no launch or input replay.
-      }
-      if (options?.allowStopped !== true) throw unavailable();
-      await this.preflight(id, m.generation, m.launchConfig.cwd, await this.host());
-      await prepareClaudeCodeResume(this.store, id, ownerId);
-      // A failed relaunch leaves the session fenced and suspended (never a half-started occupied slot).
-      try { return await this.launch(id); }
-      catch (error) { await recoverClaudeCodeWorker(this.store, id, ownerId).catch(() => {}); throw error; }
+      this.owner(ownerId);
+      return this.store.withResumeLock(id, ownerId, async () => {
+        const m = await this.store.read(id, ownerId); if (!m) throw unavailable(); await this.nativeRoot(m);
+        if (m.worker.state === "live" && !m.requiresExplicitResume) {
+          const live = await this.live(id);
+          if ((await waitForClaudeCodeWorkerReady({ store: this.store, scope: live.scope, registration: live.bytes,
+            timeoutMs: this.operationTimeouts.readinessMs })).state !== "ready") throw unavailable();
+          return this.session(m); // Reconnect only; no launch or input replay.
+        }
+        if (options?.allowStopped !== true && (m.requiresExplicitResume || !m.idleSuspension?.confirmed)) throw unavailable();
+        await this.preflight(id, m.generation, m.launchConfig.cwd, await this.host());
+        await prepareClaudeCodeResume(this.store, id, ownerId, options?.allowStopped === true);
+        // A failed relaunch leaves the session fenced and suspended (never a half-started occupied slot).
+        try { return await this.launch(id); }
+        catch (error) { await recoverClaudeCodeWorker(this.store, id, ownerId).catch(() => {}); throw error; }
+      }, this.operationTimeouts.resumeMs);
     });
   }
   private async summary(m: ClaudeCodeManagedManifest, signal?: AbortSignal, requestMs = 1_000): Promise<ManagedSessionSummary> {
     signal?.throwIfAborted();
     let state: ManagedSessionSummary["state"] = "unavailable";
-    if (m.worker.state === "none" && m.requiresExplicitResume) state = "suspended";
+    if (m.worker.state === "none" && (m.idleSuspension?.confirmed || (m.requiresExplicitResume && !m.idleSuspension))) state = "suspended";
     else if (m.worker.state === "live" && requestMs > 0) try {
       await this.nativeRoot(m);
       const live = claudeCodeLiveWorker(m, await this.host());
@@ -251,7 +283,7 @@ export class ClaudeCodeManagedRuntime implements AgentRuntime {
   turn(id: string, turnId: string) { return this.guard(async () => (await this.live(id)).client.turn(turnId)); }
   status(id: string) { return this.guard(async () => {
     const m = await this.store.read(id, this.options.ownerId); if (!m) throw unavailable(); await this.nativeRoot(m);
-    if (m.worker.state === "none" && m.requiresExplicitResume) return "offline" as const;
+    if (m.worker.state === "none") return "offline" as const;
     return (await this.live(id)).client.status();
   }); }
   inputCapabilities(id: string) { return this.guard(async () => (await this.live(id)).client.inputCapabilities()); }
@@ -306,7 +338,7 @@ export class ClaudeCodeManagedRuntime implements AgentRuntime {
       if (m.worker.state !== "none") return (await this.live(id)).client.messages();
       return this.store.withSessionLock(id, m.ownerId, async () => {
         const current = await this.store.read(id, m.ownerId);
-        if (!current || JSON.stringify(current) !== JSON.stringify(m) || !current.requiresExplicitResume) throw unavailable();
+        if (!current || JSON.stringify(current) !== JSON.stringify(m)) throw unavailable();
         return claudeCodeCleanHistory(current);
       });
     });

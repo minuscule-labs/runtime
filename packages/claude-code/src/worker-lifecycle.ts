@@ -1,4 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { randomUUID } from "node:crypto";
+import type { ManagedSessionSuspendReceipt } from "@minu/runtime-core";
 import { ClaudeCodeManagedStore, type ClaudeCodeManagedManifest } from "./managed-store.js";
 import { inspectClaudeCodeHistory } from "./native-history.js";
 import { ClaudeCodeWorkerClient } from "./worker-client.js";
@@ -67,54 +69,81 @@ function groupAbsent(group: number): boolean {
  * Unknown reply may still retire; absence + unchanged state + materialized history
  * are separate gates. Every mutation is attempted once; lost returns stay uncertain. */
 export async function suspendClaudeCodeWorker(store: ClaudeCodeManagedStore, id: string, ownerId: string,
-  workerExecutable: string, timeoutMs = 15_000): Promise<void> {
+  workerExecutable: string, timeoutMs = 15_000, options: { issueReceipt?: boolean } = {}): Promise<void | ManagedSessionSuspendReceipt> {
   try {
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 30_000) throw unavailable();
     const end = performance.now() + timeoutMs;
     const remaining = () => { const ms = Math.ceil(end - performance.now()); if (ms <= 0) throw unavailable(); return ms; };
-    const snapshot = await store.read(id, ownerId); if (!snapshot || !cleanDispatch(snapshot)) throw unavailable();
-    const live = claudeCodeLiveWorker(snapshot, workerExecutable), frozen = JSON.stringify(snapshot);
-    const exact = (current: ClaudeCodeManagedManifest | undefined) => { if (!current || JSON.stringify(current) !== frozen) throw unavailable(); };
-    await store.withWorkerAdmission(live.scope, live.bytes, async (_, current) => { exact(current); }, remaining());
-    // Require a living, authenticated idle worker before the one normal-stop request.
-    const client = new ClaudeCodeWorkerClient(live.registration, Math.min(2_000, remaining()));
-    if (await client.status() !== "idle") throw unavailable(); remaining();
-    await store.withWorkerAdmission(live.scope, live.bytes, async (_, current) => { exact(current); }, remaining());
-    try { await client.requestQuiesceIdle(); } catch { /* No retry: physical absence remains mandatory. */ }
-    while (true) {
+    // Keep wake behind physical suspension and its confirmation/cleanup, not
+    // merely behind the metadata write. Forced Stop uses no such mutex.
+    let receipt: ManagedSessionSuspendReceipt | undefined;
+    await store.withResumeLock(id, ownerId, async () => {
       remaining();
-      if (groupAbsent(live.registration.pid)) break;
-      await delay(Math.min(20, remaining()));
-    }
-    await store.withSessionLock(id, ownerId, async lease => {
-      const current = await store.read(id, ownerId); exact(current); remaining();
-      if (!groupAbsent(live.registration.pid)) throw unavailable();
-      // History is only judged AFTER proven absence (the real engine finalizes on exit). Whatever it says, the worker is gone:
-      // always fence and clear so a dead worker is never left recorded as live; an ineligible history then refuses resume and
-      // fails this call.
-      let history: unknown;
-      try { await claudeCodeCleanHistory(current!); } catch (error) { history = error ?? unavailable(); }
-      if (!groupAbsent(live.registration.pid)) throw unavailable();
-      // Fence BEFORE clear. A lost mutation return cannot leave an automatically
-      // resumable slot. Clear preserves binding/input/fence and rotates generation.
-      const fenced = await lease.update(current!.revision, { requiresExplicitResume: true });
-      await lease.clearWorkerAfterExit(fenced.revision, snapshot.generation, live.scope.reservationId, live.registration.pid);
-      if (history !== undefined) throw unavailable();
+      const snapshot = await store.read(id, ownerId); if (!snapshot) throw unavailable();
+      // Stop also revokes a receipt for an already suspended worker. No native
+      // RPC or new writer is needed, and repeated Stop remains a no-op.
+      if (!options.issueReceipt && snapshot.worker.state === "none") {
+        await store.withSessionLock(id, ownerId, async lease => {
+          const current = await store.read(id, ownerId);
+          if (!current || JSON.stringify(current) !== JSON.stringify(snapshot)) throw unavailable();
+          if (!current.requiresExplicitResume || current.idleSuspension) await lease.update(current.revision, { requiresExplicitResume: true });
+        }, remaining());
+        return;
+      }
+      if (!cleanDispatch(snapshot)) throw unavailable();
+      const live = claudeCodeLiveWorker(snapshot, workerExecutable), frozen = JSON.stringify(snapshot);
+      const exact = (current: ClaudeCodeManagedManifest | undefined) => { if (!current || JSON.stringify(current) !== frozen) throw unavailable(); };
+      await store.withWorkerAdmission(live.scope, live.bytes, async (_, current) => { exact(current); }, remaining());
+      // Require a living, authenticated idle worker before the one normal-stop request.
+      const client = new ClaudeCodeWorkerClient(live.registration, Math.min(2_000, remaining()));
+      if (await client.status() !== "idle") throw unavailable(); remaining();
+      await store.withWorkerAdmission(live.scope, live.bytes, async (_, current) => { exact(current); }, remaining());
+      try { await client.requestQuiesceIdle(); } catch { /* No retry: physical absence remains mandatory. */ }
+      while (true) {
+        remaining();
+        if (groupAbsent(live.registration.pid)) break;
+        await delay(Math.min(20, remaining()));
+      }
+      await store.withSessionLock(id, ownerId, async lease => {
+        const current = await store.read(id, ownerId); exact(current); remaining();
+        if (!groupAbsent(live.registration.pid)) throw unavailable();
+        // History is judged only after proven exit. Even invalid history must
+        // leave the proven-gone worker fenced and cleared, never recorded live.
+        let history: unknown;
+        try { await claudeCodeCleanHistory(current!); } catch (error) { history = error ?? unavailable(); }
+        if (!groupAbsent(live.registration.pid)) throw unavailable();
+        const fenced = await lease.update(current!.revision, { requiresExplicitResume: true });
+        const cleared = await lease.clearWorkerAfterExit(fenced.revision, snapshot.generation, live.scope.reservationId, live.registration.pid);
+        if (history !== undefined) throw unavailable();
+        if (options.issueReceipt && cleared.version >= 5) {
+          remaining();
+          const pending = { generation: cleared.generation, receiptId: randomUUID(), confirmed: false };
+          // Publication is still fenced. Even a lost return or failed cleanup
+          // cannot authorize wake: only a caller receiving this receipt may
+          // acknowledge intentional idle sleep in a separate operation.
+          await lease.update(cleared.revision, { version: 6, idleSuspension: pending });
+          remaining();
+          receipt = { sessionId: id, ownerId, generation: pending.generation, receiptId: pending.receiptId };
+        }
+      }, remaining());
+      remaining();
     }, remaining());
-    remaining(); // A late committed return is uncertainty, never an on-time success.
+    remaining(); // Do not return a receipt after an unconfirmed mutex release.
+    return receipt;
   } catch { throw unavailable(); }
 }
 
-/** Explicit clean resume preparation only; never clears an occupied/uncertain slot.
- * The caller subsequently uses the existing one-shot launcher, outside this lease. */
-export async function prepareClaudeCodeResume(store: ClaudeCodeManagedStore, id: string, ownerId: string): Promise<void> {
+/** Clean resume preparation; never clears an occupied/uncertain slot. Only explicit
+ * admission may clear a Stop fence. The existing one-shot launcher follows outside this lease. */
+export async function prepareClaudeCodeResume(store: ClaudeCodeManagedStore, id: string, ownerId: string, allowStopped = false): Promise<void> {
   try {
     const initial = await store.read(id, ownerId); if (!initial) throw unavailable();
     await store.withSessionLock(id, ownerId, async lease => {
       const m = await store.read(id, ownerId);
-      if (!m || JSON.stringify(m) !== JSON.stringify(initial) || m.worker.state !== "none" || !m.requiresExplicitResume) throw unavailable();
+      if (!m || JSON.stringify(m) !== JSON.stringify(initial) || m.worker.state !== "none"
+        || (!allowStopped && (m.requiresExplicitResume || !m.idleSuspension?.confirmed))) throw unavailable();
       await claudeCodeCleanHistory(m);
-      await lease.update(m.revision, { requiresExplicitResume: false });
+      if (m.requiresExplicitResume || m.idleSuspension) await lease.update(m.revision, { requiresExplicitResume: false, idleSuspension: null });
     });
   } catch { throw unavailable(); }
 }
