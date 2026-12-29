@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
+import { RuntimeAuthenticationRequiredError, nativeAuthenticationError, nativeAuthenticationErrorMessage } from "@minu/runtime-core";
 
 export type RpcEvent = Record<string, unknown>;
 
@@ -23,6 +24,7 @@ export interface PiRpcProcessOptions {
 }
 
 interface PendingRequest {
+  command: string;
   resolve(value: unknown): void;
   reject(error: Error): void;
   timer: NodeJS.Timeout;
@@ -81,7 +83,7 @@ export class PiRpcProcess {
         this.pending.delete(id);
         reject(new Error(`Pi RPC ${type} timed out`));
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { command: type, resolve, reject, timer });
     });
     this.child.stdin.write(`${JSON.stringify({ id, type, ...fields })}\n`);
     return result;
@@ -141,9 +143,12 @@ export class PiRpcProcess {
       if (!request) return;
       this.pending.delete(event.id);
       clearTimeout(request.timer);
-      if (event.success === false) request.reject(event.command === "get_integrations" && event.error === "Unknown command: get_integrations"
+      if (event.success === false) request.reject(request.command === "get_integrations" && event.error === "Unknown command: get_integrations"
         ? new PiRpcUnsupportedCommandError("Integration inspection unsupported")
-        : new Error(String(event.error ?? "Pi RPC request failed")));
+        : request.command === "prompt"
+          ? nativeAuthenticationError(event.error) || nativeAuthenticationErrorMessage(event.error)
+            ? new RuntimeAuthenticationRequiredError("pi") : new Error("Pi native prompt request failed")
+          : new Error(String(event.error ?? "Pi RPC request failed")));
       else request.resolve(event.data);
       return;
     }

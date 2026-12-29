@@ -814,6 +814,65 @@ test("owner/config/input preflight and inventory stay private and do not start o
   await f.runtime.resume(session.id, "owner", { allowStopped: true }); await f.runtime.stop(session.id);
 });
 
+test("provider auth failure keeps the session and receipt, redacts diagnostics and permits only new explicit work", async t => {
+  const f = await fixture(t, { MINU_CLAUDE_FIXTURE_USER_LOG: "" });
+  const log = join(f.root, "auth-inputs"); f.options.nativeOptions!.env!.MINU_CLAUDE_FIXTURE_USER_LOG = log;
+  const runtime = f.controller(), session = await runtime.startManaged({ cwd: f.cwd }, "owner");
+  await runtime.startTurn(session.id, "original", "expired-auth");
+  const failed = (await until(() => runtime.turn(session.id, "original"), turn => turn?.status !== "running"))!;
+  assert.equal(failed.status, "failed"); assert.equal(failed.failureCode, "authentication_required"); assert.match(failed.error!, /`claude`/);
+  assert.doesNotMatch(JSON.stringify([failed, await runtime.messages(session.id)]), /PRIVATE_/);
+  const before = (await f.read(session.id))!;
+  const reconnected = f.controller(); await reconnected.resume(session.id, "owner");
+  await reconnected.startTurn(session.id, "original", "expired-auth");
+  assert.equal((await readFile(log, "utf8")).trim().split("\n").length, 1);
+  await reconnected.startTurn(session.id, "network", "network-error");
+  const network = (await until(() => reconnected.turn(session.id, "network"), turn => turn?.status !== "running"))!;
+  assert.equal(network.status, "failed"); assert.equal(network.failureCode, undefined); assert.doesNotMatch(network.error!, /PRIVATE_/);
+  await reconnected.startTurn(session.id, "new", "401 /login is ordinary quoted text");
+  const next = (await until(() => reconnected.turn(session.id, "new"), turn => turn?.status !== "running"))!;
+  assert.equal(next.status, "completed"); assert.equal(next.failureCode, undefined);
+  const after = (await f.read(session.id))!;
+  assert.deepEqual(after.native, before.native); assert.equal(after.generation, before.generation);
+});
+
+test("auth observation does not interrupt an accepted native retry or poison its later success", async t => {
+  const f = await fixture(t), release = join(f.root, "auth-release");
+  f.options.nativeOptions!.env!.MINU_CLAUDE_AUTH_RELEASE = release;
+  const runtime = f.controller(), session = await runtime.startManaged({ cwd: f.cwd }, "owner");
+  await runtime.startTurn(session.id, "retrying", "auth-retry");
+  await delay(50);
+  const pending = (await runtime.turn(session.id, "retrying"))!;
+  assert.equal(pending.status, "running"); assert.equal(pending.failureCode, undefined);
+  await writeFile(release, "signed-in");
+  const completed = (await until(() => runtime.turn(session.id, "retrying"), turn => turn?.status !== "running"))!;
+  assert.equal(completed.status, "completed"); assert.equal(completed.failureCode, undefined);
+});
+
+for (const latest of ["assistant", "retry", "reply"]) test(`earlier auth failure does not classify a later network failure (${latest})`, async t => {
+  const f = await fixture(t), release = join(f.root, "auth-release"), log = join(f.root, "auth-inputs");
+  Object.assign(f.options.nativeOptions!.env!, { MINU_CLAUDE_AUTH_RELEASE: release, MINU_CLAUDE_FIXTURE_USER_LOG: log });
+  const runtime = f.controller(), session = await runtime.startManaged({ cwd: f.cwd }, "owner");
+  const input = `auth-then-network-${latest}`;
+  await runtime.startTurn(session.id, "retrying", input);
+  await delay(50);
+  const pending = (await runtime.turn(session.id, "retrying"))!;
+  assert.equal(pending.status, "running"); assert.equal(pending.failureCode, undefined);
+  const before = (await f.read(session.id))!;
+  await writeFile(release, "signed-in");
+  const failed = (await until(() => runtime.turn(session.id, "retrying"), turn => turn?.status !== "running"))!;
+  assert.equal(failed.status, "failed"); assert.equal(failed.failureCode, undefined);
+  assert.equal(failed.error, "Claude Code turn failed"); assert.equal(failed.response, undefined);
+  assert.doesNotMatch(JSON.stringify([failed, await runtime.messages(session.id)]), /PRIVATE_/);
+  const reconnected = f.controller(); await reconnected.resume(session.id, "owner");
+  assert.deepEqual(await reconnected.startTurn(session.id, "retrying", input), failed);
+  assert.equal((await readFile(log, "utf8")).trim().split("\n").length, 1, "native retries and receipt recovery never redispatch input");
+  await reconnected.startTurn(session.id, "new", "New explicit work");
+  assert.equal((await until(() => reconnected.turn(session.id, "new"), turn => turn?.status !== "running"))?.status, "completed");
+  const after = (await f.read(session.id))!;
+  assert.deepEqual(after.native, before.native); assert.equal(after.generation, before.generation);
+});
+
 test("auth preflight: unauthenticated native login throws the specific error before any session exists", async t => {
   const f = await fixture(t, { MINU_CLAUDE_FIXTURE_ACCOUNT: "none", MINU_CLAUDE_FIXTURE_PROBE: "" });
   const probes = join(f.root, "probes"); f.options.nativeOptions!.env!.MINU_CLAUDE_FIXTURE_PROBE = probes;

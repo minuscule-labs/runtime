@@ -73,7 +73,7 @@ export function workerTurn(value: unknown): AgentTurn {
   return { id: turnId(data.id), status: data.status as AgentTurn["status"], input: string(data.input),
     createdAt: date(data.createdAt), updatedAt: date(data.updatedAt),
     ...(data.error === undefined ? {} : { error: string(data.error) }),
-    ...(data.status === "failed" && (data.failureCode === "claude_skills_unavailable" || data.failureCode === "claude_skill_discovery_failed")
+    ...(data.status === "failed" && (data.failureCode === "claude_skills_unavailable" || data.failureCode === "claude_skill_discovery_failed" || data.failureCode === "authentication_required")
       ? { failureCode: data.failureCode } : {}),
     ...(data.response === undefined ? {} : { response: workerMessage(data.response) }) };
 }

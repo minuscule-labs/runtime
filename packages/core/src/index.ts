@@ -93,6 +93,8 @@ export interface RuntimeMessage {
   toolName?: string;
 }
 
+export { authenticationRequiredMessage, RuntimeAuthenticationRequiredError, nativeAuthenticationError, nativeAuthenticationErrorMessage } from "./authentication.js";
+
 export type AgentTurnStatus = "running" | "completed" | "failed" | "interrupted";
 
 export interface AgentTurn {
@@ -101,8 +103,8 @@ export interface AgentTurn {
   input: string;
   response?: RuntimeMessage;
   error?: string;
-  /** Bounded pre-dispatch classification; consumers must not parse error text. */
-  failureCode?: "claude_skills_unavailable" | "claude_skill_discovery_failed";
+  /** Bounded failure classification; consumers must not parse error text. */
+  failureCode?: "claude_skills_unavailable" | "claude_skill_discovery_failed" | "authentication_required";
   createdAt: string;
   updatedAt: string;
 }

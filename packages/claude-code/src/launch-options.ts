@@ -9,7 +9,7 @@ type Effort = typeof EFFORT[number];
 export interface ClaudeCodeDiscovery { models: ModelInfo[]; skills: SlashCommand[]; skillDiscoveryFailed?: boolean }
 
 export class ClaudeCodeSkillSelectionError extends Error {
-  constructor(readonly code: NonNullable<AgentTurn["failureCode"]>) {
+  constructor(readonly code: Exclude<NonNullable<AgentTurn["failureCode"]>, "authentication_required">) {
     super(code === "claude_skills_unavailable"
       ? "Claude Code did not report one or more selected skills. Review Skills before starting a new session."
       : "Claude Code skill discovery failed. Retry discovery before starting a new session.");

@@ -8,7 +8,7 @@ import {
   query, type CanUseTool, type HookCallback, type McpServerStatus, type Query, type SDKMessage, type SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 import {
-  hostToolDefinitions, hostToolTarget, type HostToolExecution, type RuntimeHostToolTarget, runtimeInput, type AgentReasoningLevel, type AgentEvent, type AgentRuntime, type AgentSession, type AgentStartConfig,
+  authenticationRequiredMessage, hostToolDefinitions, hostToolTarget, type HostToolExecution, type RuntimeHostToolTarget, runtimeInput, type AgentReasoningLevel, type AgentEvent, type AgentRuntime, type AgentSession, type AgentStartConfig,
   type AgentStatus, type AgentTurn, type ManagedAgentSession, type ManagedSessionSummary, type RuntimeActivityEvent, type RuntimeActivityPhase,
   type RuntimeActivityOptions, type RuntimeImageContent, type RuntimeMessage, type ManagedSessionSuspendReceipt,
   type RuntimeIntegrationSnapshot, type RuntimeLaunchCapabilities, type RuntimeSessionCapabilities, type RuntimeSessionEvents, type RuntimeSessionProfile,
@@ -104,6 +104,7 @@ interface Execution {
   written: ReturnType<typeof deferred>;
   done: ReturnType<typeof deferred>;
   interruptRequested: boolean;
+  authenticationRequired?: boolean;
   permissionAbort: AbortController;
   evidence: ClaudeCodeSettlementEvidence;
 }
@@ -832,7 +833,9 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
     if ("parent_tool_use_id" in message && message.parent_tool_use_id) return;
     if ("user_message_uuid" in message && message.user_message_uuid
       && message.user_message_uuid !== execution.nativeId && !execution.steerIds.has(message.user_message_uuid)) throw new Error("Native turn identity mismatch");
-    if (message.type === "stream_event") {
+    if (message.type === "system" && message.subtype === "api_retry") {
+      execution.authenticationRequired = message.error === "authentication_failed";
+    } else if (message.type === "stream_event") {
       const event = message.event;
       if (event.type === "content_block_delta" && event.delta.type === "text_delta") {
         this.emit(state, { type: "message_delta", delta: event.delta.text });
@@ -841,6 +844,10 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
         this.toolStarted(state, event.content_block.id, event.content_block.name);
       }
     } else if (message.type === "assistant") {
+      // Track the latest model outcome, not an earlier failure from a recovered retry.
+      // Error assistants are diagnostics, not replies; retries remain pending.
+      execution.authenticationRequired = message.error === "authentication_failed";
+      if (message.error) return;
       const text: string[] = [];
       for (const block of message.message.content) {
         if (block.type === "text") text.push(block.text);
@@ -862,7 +869,9 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
     } else if (message.type === "result") {
       if (execution.interruptRequested) this.finish(state, execution, "interrupted", undefined, undefined, "native");
       else if (message.subtype !== "success" || message.is_error) {
-        this.finish(state, execution, "failed", undefined, "Claude Code turn failed", "native");
+        this.finish(state, execution, "failed", undefined,
+          execution.authenticationRequired ? authenticationRequiredMessage("claude-code") : "Claude Code turn failed", "native",
+          execution.authenticationRequired ? "authentication_required" : undefined);
       } else {
         if (typeof message.result !== "string") throw new Error("Invalid Claude Code result");
         const response: RuntimeMessage = { role: "assistant", content: message.result, timestamp: Date.now() };
@@ -882,12 +891,12 @@ export class ClaudeCodeAgentRuntime implements AgentRuntime {
   }
 
   private finish(state: SessionState, execution: Execution, status: AgentTurn["status"], response?: RuntimeMessage, error?: string,
-    evidence: ClaudeCodeSettlementEvidence = "uncertain"): void {
+    evidence: ClaudeCodeSettlementEvidence = "uncertain", failureCode?: AgentTurn["failureCode"]): void {
     if (state.active !== execution) return;
     state.guidance.close(execution);
     execution.permissionAbort.abort();
     execution.evidence = evidence;
-    execution.turn = { ...execution.turn, status, response, error, updatedAt: new Date().toISOString() };
+    execution.turn = { ...execution.turn, status, response, error, ...(status === "failed" && failureCode ? { failureCode } : {}), updatedAt: new Date().toISOString() };
     state.active = undefined;
     state.tools.clear();
     state.hostTools?.clear();

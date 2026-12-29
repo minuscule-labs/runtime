@@ -187,6 +187,19 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       }, 5);
     } else result(response);
   } else if (method === "turn/start") {
+    if (["auth-terminal", "auth-reject", "auth-network"].includes(scenario)
+      && Array.isArray(params.input) && params.input.some((item: any) => item.text === "expired-auth")) {
+      if (scenario === "auth-reject") { emit({ id, error: { code: -32001, data: { httpStatusCode: 401 }, message: "PRIVATE_AUTH_DIAGNOSTIC" } }); return; }
+      pendingInput = params.input; nativeId = `native-turn-${++count}`;
+      const turn = { id: nativeId, status: "inProgress", items: [] };
+      savedTurns.push({ id: nativeId, status: "failed", itemsView: "full", items: [{ id: `${nativeId}-user`, type: "userMessage", content: pendingInput }] });
+      if (persistent) writeFileSync(historyPath, JSON.stringify(savedTurns));
+      result({ turn });
+      setTimeout(() => notification("turn/completed", { threadId: "native-thread", turn: { ...turn, status: "failed", error: {
+        codexErrorInfo: { httpConnectionFailed: { httpStatusCode: scenario === "auth-network" ? 500 : 401 } },
+        message: "401 from a tool is not model authentication PRIVATE_AUTH_DIAGNOSTIC",
+      } } }), 10); return;
+    }
     if (scenario === "exit") { process.exit(7); }
     if (scenario === "turn-error" || scenario === "image-error") { emit({ id, error: { message: scenario === "image-error" ? JSON.stringify(params.input) : "turn rejected" } }); return; }
     if (scenario === "history-image-error" && count > 0) { emit({ id, error: { message: JSON.stringify(savedTurns) } }); return; }

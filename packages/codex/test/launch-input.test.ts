@@ -115,6 +115,26 @@ test("a missing codex executable is a named setup error from capabilities and st
   }
 });
 
+for (const scenario of ["auth-terminal", "auth-reject", "auth-network"]) test(`mid-session ${scenario} retains identity without replay or raw diagnostics`, async t => {
+  const f = await fixture(t, `lifecycle-${scenario}`), session = await f.remember(await f.runtime.startManaged({ cwd: f.cwd }, "owner"));
+  const first = await settled(f.runtime, session.id, await f.runtime.startTurn(session.id, "first", "initial question"));
+  assert.equal(first.status, "completed");
+  const before = (await f.store.read(session.id, "owner"))!;
+  const failed = await settled(f.runtime, session.id, await f.runtime.startTurn(session.id, "expired", "expired-auth"));
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.failureCode, scenario === "auth-network" ? undefined : "authentication_required");
+  if (scenario !== "auth-network") assert.match(failed.error!, /codex login/);
+  assert.doesNotMatch(JSON.stringify(failed), /PRIVATE_/);
+  const count = (await f.calls()).filter(call => call.method === "turn/start").length;
+  const next = new CodexAgentRuntime(f.options); await next.resume(session.id, "owner");
+  await next.startTurn(session.id, "expired", "expired-auth");
+  assert.equal((await f.calls()).filter(call => call.method === "turn/start").length, count);
+  const completed = await settled(next, session.id, await next.startTurn(session.id, "new", "new explicit question"));
+  assert.equal(completed.status, "completed"); assert.equal(completed.failureCode, undefined);
+  const after = (await f.store.read(session.id, "owner"))!;
+  assert.deepEqual(after.native, before.native); assert.equal(after.generation, before.generation);
+});
+
 test("a signed-out codex is a named setup error before discovery or any thread exists", async t => {
   const f = await fixture(t, "signed-out");
   const error = await f.runtime.capabilities({ cwd: f.cwd }).then(() => undefined, caught => caught);
